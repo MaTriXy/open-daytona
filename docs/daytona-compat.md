@@ -1,0 +1,97 @@
+# Daytona SDK compatibility layers
+
+The gateway serves two translations of Daytona's REST API onto the pool's own `/v1` API, one for each protocol the
+official `daytona` Python SDK speaks:
+
+| SDK | protocol | point it at | code |
+|---|---|---|---|
+| 0.x, e.g. `pip install "daytona<1"`; Harbor pins `daytona>=0.210,<1` | 0.x API and toolbox | `DAYTONA_API_URL=http://<gateway>:8790/api` | `gateway/daytona_compat.py` |
+| 2.x, what a plain `pip install daytona` gives | v2 | `DAYTONA_V2_API_URL=http://<gateway>:8790/api/v2` | `gateway/daytona_v2.py` |
+
+Both take the pool's bearer token as the API key: `DAYTONA_API_KEY=$(cat ~/.config/open-daytona/token)`.
+`--no-daytona-api` turns both off. If clients reach the gateway under a different address than the `Host` header it
+sees (a proxy, a tunnel), pass `--public-url http://<address>` so the toolbox URLs it hands out are reachable.
+
+Not affiliated with or endorsed by Daytona Platforms, Inc. Daytona is a trademark of its owner.
+
+## What was tested
+
+`tests/daytona_sdk_test.py` drives the unmodified SDK's async client through every call marked tested below, against
+a gateway and a real node on a Linux VM, and checks each call's visible result: 21 of 21 checks pass with `daytona`
+0.234.0 and 20 of 20 with `daytona` 2.3.0. Other versions were not tested. The behavior column says what the layer
+does; for create, the test checks that the sandbox runs and that its env vars and labels apply, not each resource
+mapping. SDK 2.x's bundled 0.x client, `Daytona().v0`, always connects to Daytona's own service (its source passes
+that URL explicitly) and cannot be pointed here. Below, `d` is an `AsyncDaytona()` client.
+
+## SDK 0.x
+
+| SDK call | behavior here | tested |
+|---|---|---|
+| `d.create(CreateSandboxFromImageParams(image=Image.base(ref), resources, labels, env_vars, auto_stop_interval))` | a pool sandbox from the image; `cpu`, `memory` and `disk` in GiB map to the pool's; `auto_stop_interval` minutes becomes the idle TTL, 0 meaning none; env vars apply to every command | yes |
+| `d.create(...image=Image.base(ref).run_commands(...))` | the Dockerfile is built by the pool's builder | yes |
+| `d.get`, `d.list(ListSandboxesQuery(labels=...))`, `sandbox.delete()` | state `started`, `stopped`, or `error` if the sandbox was lost; list filters on all given labels and returns one page | yes |
+| `sandbox.stop()`, `sandbox.start()` | stop keeps the sandbox's files and ends the processes its commands started; start boots it again | yes |
+| `sandbox.set_autostop_interval()`, `set_ttl()` | accepted but not applied: the idle TTL is fixed at create | yes |
+| `sandbox.process.exec(cmd, cwd, env, timeout)` | exit code and merged output; a timeout gives exit code 124 | yes |
+| `create_session`, `execute_session_command` (`run_async` true and false), `get_session_command`, `get_session_command_logs`, `delete_session` | stdout and stderr apart; the working directory, exported variables and functions carry over between a session's commands | yes |
+| `get_session_command_logs_async`, over a WebSocket | stdout and stderr chunks, delivered when the command ends | yes |
+| `sandbox.fs.upload_file(bytes, path)`, `download_file(path)`, `get_file_info`, `list_files`, `create_folder`, `delete_file` | a missing file raises `DaytonaNotFoundError` | yes |
+| create with `ttl_minutes`, `network_block_all`, a plain-string image or another image without local files; the file calls with local paths, `upload_files`, `download_files`; the auto-archive, auto-delete and auto-pause setters; `CreateSandboxFromSnapshotParams(snapshot=ref)`, whose name is taken as an image reference; `get_work_dir`, `get_user_home_dir` | served by the same handlers | no |
+
+## SDK 2.x, the v2 protocol
+
+| SDK call | behavior here | tested |
+|---|---|---|
+| `d.v2.create(image_ref, env, labels, resources)` | a pool sandbox from the registry image; `Resources` cores and GiB map to the pool's | yes |
+| `d.v2.create_from_build(ImageBuilder.from_registry(ref).run_commands(...))` | the image build returns at once and the pool builds the Dockerfile when the sandbox is created | yes |
+| `d.v2.get`, `d.v2.search(labels=...)`, `sandbox.delete()` | status `started`, `stopped`, or `error` if the sandbox was lost; search filters on labels only and returns one page | yes |
+| `sandbox.stop()`, `sandbox.start()` | as for 0.x | yes |
+| `sandbox.update_lifecycle_policy(...)` | accepted and echoed, not applied | yes |
+| `sandbox.exec(cmd, cwd, env, execution_timeout)` / `process.run` | exit code, stdout and stderr apart; `execution_timeout` gives exit code 124 and reason `timed_out` | yes |
+| `process.start` with `handle.wait`, `handle.logs`, and `handle.stream_logs` over SSE | logs arrive when the process ends | yes |
+| `process.create_session` and `session.run` | working directory, exported variables and functions carry over between commands | yes |
+| `fs.write_bytes`, `read_bytes`, `stat`, `list`, `mkdir`, `remove` | a missing file raises `NotFoundError` | yes |
+| `fs.upload_file`, `download_file`, `session.start`, `d.v2.list`, `argv=` commands, other builders without local files; `create(..., lifecycle_policy=...)`, whose idle expiry and timeout map to the pool's TTLs | served by the same handlers | no |
+
+The v2 SDK also asks for an events-hub ticket and a sandbox access token. Both answer 501 here; the SDK then polls and
+uses the API key, and the tests pass that way.
+
+Harbor's Daytona environment, read from its source, makes these calls for a single-container task: create from an
+image or a Dockerfile, a session per command with async polling and separate stdout and stderr, file upload and
+download, file info and listing, list by labels, stop and delete. All are among the tested 0.x calls. Harbor itself
+was not run against this layer, and its SSH-access and network-settings calls are not supported.
+
+## How the harder parts work
+
+- Session state: before each session command the layer restores the session's saved exported variables, functions
+  and working directory from a directory inside the sandbox, runs the command in that shell, and saves them again on
+  exit, whatever way the command ends. By the wrapper's design, unexported variables, aliases, shell options and
+  background jobs do not carry over, and concurrent commands in one session race on the saved state.
+- Stop and start: stop checkpoints the whole sandbox with gVisor's `runsc checkpoint`, which holds its files because
+  gVisor keeps the writable layer in sandbox memory, then ends its host processes; start restores it. Files come back;
+  processes that commands started do not (the smoke test checks both), as when a hosted sandbox stops. The checkpoint
+  sits on the node's disk at about the size of the sandbox's committed memory, which includes the files it wrote. A
+  stopped sandbox is deleted after the daemon's `--stopped-ttl`, a day by default; pilots pass it in
+  `SBX_DAEMON_ARGS`.
+- Log streaming: the pool's `/v1` API returns a command's output when the command ends, so the 0.x WebSocket and the
+  v2 SSE stream both deliver the whole output at that point.
+
+## Not supported
+
+Calls the layers do not implement answer HTTP 501 with the call's name, which SDK 0.x raises as `DaytonaError` and
+2.x as `NotSupportedError`. In particular:
+
+- images with local files: `Image.from_dockerfile` with `COPY` of local files or `add_local_file` in 0.x, where the
+  SDK uploads the context to S3 over HTTPS and its S3 client refuses plain HTTP (the test checks the error), and an
+  `ImageBuilder` with local files in 2.x. The pool's own `/v1` API takes a build context inline;
+- snapshots, volumes, preview links and inbound ports, SSH access, PTY sessions, LSP, git helpers, the code
+  interpreter, computer use, file search and replace, permissions, network-policy changes, pause and resume, fork,
+  resize, organizations and API keys;
+- GPU sandboxes, which are refused at create.
+
+## Differences in behavior
+
+- Commands run as root by default.
+- Resource semantics are the pool's: `cpu` is a floor of pinned cores with no hard cap, and the memory limit is
+  polled (see [design.md](design.md)).
+- Sandbox ids have the pool's form, `j<job>-<hex>`.

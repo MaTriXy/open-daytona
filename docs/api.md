@@ -1,0 +1,72 @@
+# HTTP API (`/v1`)
+
+The node daemon (`sbxd/sbxd.py`) and the gateway (`gateway/gateway.py`) speak the same API, so a client can talk to
+one node directly or to the whole pool through the gateway. Every request carries `Authorization: Bearer <token>`.
+Bodies are JSON unless noted. `client/sbxclient.py` wraps all of it.
+
+The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [daytona-compat.md](daytona-compat.md).
+
+## Sandboxes
+
+| method and path | body / query | returns |
+|---|---|---|
+| `POST /v1/sandboxes` | `image` or `dockerfile` (+ `build_context`), `cpu`, `memory` (GiB), `disk_gb`, `labels`, `network_block_all`, `idle_ttl_sec`, `ttl_sec`, `request_id`, `workdir` | the sandbox (below) plus `build_secs`, `start_secs`, `cached` |
+| `GET /v1/sandboxes[?label=k=v]` | | `{"sandboxes": [...]}` |
+| `DELETE /v1/sandboxes?label=k=v` | | `{"deleted": [ids]}` |
+| `GET /v1/sandboxes/<id>` | | the sandbox: `id`, `image_key`, `labels`, `cpu`, `memory_gb`, `disk_gb`, `cpus`, `created`, `last_active`, `workdir`, `lost`, `stopped`, `running_execs`, `oom_kills`, memory figures |
+| `DELETE /v1/sandboxes/<id>` | | `{"deleted": true}` |
+| `POST /v1/sandboxes/<id>/heartbeat` | | `{"ok": true}` |
+| `POST /v1/sandboxes/<id>/stop` | | the sandbox, `stopped: true`: checkpointed to the node's disk, the processes its commands started ended, its files kept |
+| `POST /v1/sandboxes/<id>/start` | | the sandbox, restored from its checkpoint |
+
+- `build_context` is `{relative path: base64 content}`; COPY and ADD read from it. Context files get mode 0664 and
+  directories 0775, the modes hosted sandbox images show for COPYed files.
+- `request_id` makes a create idempotent: a retried create returns the same sandbox. The gateway keeps a retried
+  create on the node it first went to.
+- Every call counts as activity. A sandbox nobody has called for `idle_ttl_sec` (default 900) is deleted, unless a
+  command is running in it. This reaps the sandboxes of a client that died.
+- A stopped sandbox answers 409 to commands and file calls until it is started. It is deleted once the daemon's
+  `--stopped-ttl` (default a day) has passed since it stopped.
+- A sandbox id starts with its node's key (`j<job>-`), which is how the gateway routes it.
+
+## Commands
+
+| method and path | body / query | returns |
+|---|---|---|
+| `POST /v1/sandboxes/<id>/exec` | `cmd`, `user` (default root), `env`, `timeout` (s), `exec_id`, `wait` (s, at most 60) | `{"done", "rc", "output_b64", "secs", "exec_id"}`, or `{"done": false}` if still running after `wait` |
+| `GET /v1/sandboxes/<id>/exec/<exec_id>?wait=S` | | the same, long-polled |
+
+- The command text reaches the sandbox on stdin and runs under `bash`, so a `pkill -f` inside it cannot match its own
+  shell.
+- stdout and stderr are merged. Output over 8 MiB comes back as the first 4 MiB, a marker line and the last 4 MiB.
+- `rc` 124 means the command timed out; 137 means a process was killed (for example by the memory limit).
+- `exec_id` is chosen by the client and makes the call idempotent: resending the same id returns the same command's
+  result and never runs it twice. Retry 502 and 503 with the same id.
+- A process the command leaves running in the background, still holding stdout, does not block the result.
+
+## Files
+
+| method and path | body / query | returns |
+|---|---|---|
+| `PUT /v1/sandboxes/<id>/file?path=P&user=U` | raw bytes | `{"ok": true, "bytes": n}`; parent directories are created, the file is owned by `U` |
+| `GET /v1/sandboxes/<id>/file?path=P` | | raw bytes; 404 if unreadable |
+
+## Pool
+
+| method and path | body | returns |
+|---|---|---|
+| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state. Gateway: every live node's health plus totals |
+| `GET /v1/stats` (daemon) | | per-sandbox memory, time-averaged and peak |
+| `POST /v1/prebuild` | `{"path": <jsonl of task rows, or a directory of *.json specs>}` | starts building or importing every image listed; a node takes no creates until it is done |
+
+## Status codes
+
+| code | meaning | client action |
+|---|---|---|
+| 400 | bad request | fix the request |
+| 401 | wrong or missing token | |
+| 404 | no such sandbox, command or file | |
+| 409 | the sandbox is stopped | start it |
+| 410 | the sandbox or its node is gone | drop the rollout |
+| 422 | image build failed (cached for 10 minutes; the message has the build log's tail) | do not retry |
+| 502, 503 | no capacity, node warming or draining, node slow or unreachable | retry with backoff (same `request_id` / `exec_id`) |

@@ -1,0 +1,13 @@
+# ~/.config/systemd/user/open-daytona-gateway.service on the gateway host. Replace /path/to/open-daytona, the bind address and
+# the backends. Direct mode: --registry-dir /path/to/open-daytona/registry (the gateway reads the pilots' entries on a
+# shared filesystem). Relay mode: --backends 127.0.0.1:9100-9115 (docs/relay.md).
+[Unit]
+Description=open-daytona gateway
+
+[Service]
+ExecStart=/usr/bin/python3 -I /path/to/open-daytona/gateway/gateway.py --bind 127.0.0.1 --port 8790 --registry-dir /path/to/open-daytona/registry --log /path/to/open-daytona/logs/gateway.log
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

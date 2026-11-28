@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/open-daytona-relay.service on the host that holds the relay tunnels (docs/relay.md).
+# Replace /path/to/open-daytona with your SBX_HOME. If the home directory is shared across login nodes, add
+# ConditionHost=<that host> so only one of them runs it.
+[Unit]
+Description=open-daytona relay: reverse tunnels from the gateway host to the pilot daemons
+
+[Service]
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c '. /path/to/open-daytona/slurm/common.sh && exec python3 -I /path/to/open-daytona/slurm/relay/relayd.py'
+Restart=always
+RestartSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

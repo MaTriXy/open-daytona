@@ -1,0 +1,10 @@
+# fetched by sbxd/install_runsc.sh
+/bin/
+# site config, local state and logs
+/open-daytona.env
+/registry/
+/logs/
+/traces/
+/tmp/
+__pycache__/
+*.pyc
