@@ -180,6 +180,11 @@ as slots free:
   under gVisor than under Linux, so such a task can be killed here while it fits elsewhere.
 - Dockerfile coverage: one FROM stage; no `ADD <url>`, archive auto-extraction, zstd layers or `COPY --chmod`.
 - Cold builds take tens of seconds to minutes per image; the shared cache and prebuild pay that once per pool.
+- C-c can be lost in a terminal: under gVisor runsc, once a line typed with Enter sits unread on a tty (keys sent to a
+  tmux pane while a command runs), C-c raises no SIGINT. The fix is proposed upstream in
+  [google/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062); until it lands, a runsc built with that patch
+  resolves it, or, from an exec, `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground
+  process group.
 - One gateway, over plain HTTP: keep it, and the nodes' daemon ports, on a network you trust.
 - Daytona SDK: the autostop, TTL and lifecycle-policy setters are accepted but not applied; behind a proxy or
   tunnel the gateway needs `--public-url` for the SDK's toolbox URLs; calls not listed in [docs/daytona-compat.md](docs/daytona-compat.md) are unsupported. Images with local files are
