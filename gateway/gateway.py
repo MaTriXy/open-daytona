@@ -137,7 +137,7 @@ class Gateway:
         self.sticky = collections.OrderedDict()  # request_id -> node key
         self.pool = Pool()
         self.counters = collections.Counter()
-        self.adm = admission.Admission(self, a.cores_per_sandbox, a.queue_timeout)
+        self.adm = admission.Admission(self, a.cores_per_sandbox, a.queue_timeout, a.queue_retry_grace)
 
     def log(self, msg, **kv):
         LOG(msg, **kv)
@@ -261,15 +261,17 @@ class Gateway:
             return self.create(body_bytes)
         spec = json.loads(body_bytes or b"{}")
         qt = spec.pop("queue_timeout_sec", None)
-        e = self.adm.submit(spec, timeout=float(qt) if qt is not None else None)
-        e.ev.wait()
+        e = self.adm.submit(spec, timeout=float(qt) if qt is not None else None, park=True)
+        ev = e.ev  # a retry that resumes a parked entry gives it a new event; this request waits on its own
+        ev.wait()
         if e.state == "done":
             return 200, "application/json", json.dumps(dict(e.sandbox, admission_wait_secs=e.wait_secs())).encode()
+        if e.state in ("expired", "parked", "queued", "creating"):  # queue timeout; parked: a retry resumes the place
+            msg = (e.error or (503, "queued without a free slot"))[1]
+            return 503, "application/json", json.dumps({"error": msg, "queue_timeout": True,
+                                                         "retryable": True}).encode()
         status, msg = e.error or (503, "create cancelled")
-        out = {"error": msg}
-        if e.state == "expired":
-            out.update(queue_timeout=True, retryable=True)
-        return status, "application/json", json.dumps(out).encode()
+        return status, "application/json", json.dumps({"error": msg}).encode()
 
     def create(self, body_bytes):
         t_in = time.time()
@@ -471,6 +473,9 @@ def main():
                     help="CPU admission: run at most floor(live cores / this) sandboxes and queue other creates; 0 = off")
     ap.add_argument("--queue-timeout", type=float, default=float(os.environ.get("SBX_GW_QUEUE_TIMEOUT", "3000")),
                     help="seconds a create may wait in the admission queue unless the request sets its own")
+    ap.add_argument("--queue-retry-grace", type=float, default=float(os.environ.get("SBX_GW_QUEUE_RETRY_GRACE", "120")),
+                    help="seconds a /v1 create that hit its queue timeout keeps its queue place for a retry with the "
+                         "same request_id; 0 drops it at once")
     ap.add_argument("--log", default=None)
     a = ap.parse_args()
     if not a.backends and not a.registry_dir:

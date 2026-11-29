@@ -25,8 +25,9 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
   waits on the same queue entry. The gateway keeps a retried create on the node it first went to.
 - Through the gateway, a create beyond the pool's CPU capacity waits in the admission queue (README, "Semantics")
   and the request blocks meanwhile; after `queue_timeout_sec` (default the gateway's `--queue-timeout`, 3000 s) it
-  returns 503 with `queue_timeout: true` (`sbxclient`'s `create` retries 503s, which queues the create again at the
-  back). A created sandbox's record then carries `admission_wait_secs`.
+  returns 503 with `queue_timeout: true`. The create keeps its queue place for the gateway's `--queue-retry-grace`
+  (120 s): a retry with the same `request_id` in that window resumes there instead of joining the back, and one nobody
+  retries is dropped. `sbxclient`'s `create` retries 503s with the same `request_id`. A created sandbox's record then carries `admission_wait_secs`.
 - Every call counts as activity. A sandbox nobody has called for `idle_ttl_sec` (default 900) is deleted, unless a
   command is running in it. This reaps the sandboxes of a client that died.
 - A stopped sandbox answers 409 to commands and file calls until it is started. It is deleted once the daemon's
@@ -59,7 +60,7 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
 
 | method and path | body | returns |
 |---|---|---|
-| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state, `n_stopped`. Gateway: every live node's health plus totals, and `admission`: `cores_per_sandbox`, `cores` (live nodes' sandbox cores), `capacity`, `running` (counting creates in flight), `creating` (creates in flight), `queued`, `oldest_wait_secs` |
+| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state, `n_stopped`. Gateway: every live node's health plus totals, and `admission`: `cores_per_sandbox`, `cores` (live nodes' sandbox cores), `capacity`, `running` (counting creates in flight), `creating` (creates in flight), `queued`, `parked` (timed-out creates holding their place for a retry), `oldest_wait_secs` |
 | `GET /v1/stats` (daemon) | | per-sandbox memory, time-averaged and peak |
 | `POST /v1/prebuild` | `{"path": <jsonl of task rows, or a directory of *.json specs>}` | starts building or importing every image listed; a node takes no creates until it is done |
 

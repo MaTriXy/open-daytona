@@ -10,6 +10,12 @@ The running count is kept here and corrected from the nodes' health: after a pro
 local change, it is set to the nodes' sum of (sandboxes + starting - stopped), which also catches sandboxes the
 nodes reaped by idle TTL and nodes that went away.
 
+A /v1 create whose queue timeout runs out gets its 503 but keeps its place in the queue for --queue-retry-grace
+("parked": skipped by admission, so it holds up nobody): a retry with the same request_id within that window resumes
+at the original position, so a client that retries does not wait at the back a second time. An entry nobody retries
+in time is dropped. Daytona-SDK creates are not parked: their timeouts mean the create is deleted, as those SDKs
+document, and they do not retry it.
+
 A queued create is an Entry with a queue id ("q" + hex). The /v1 route blocks on it; the Daytona layers return the
 queue id at once and the SDK polls it. A created sandbox carries the queue id in a reserved label, so the id keeps
 resolving after a gateway restart. Python 3.9+, standard library only.
@@ -21,12 +27,15 @@ RETRY_PAUSE = 2.0   # after a node refused an admitted create (503: no memory, w
 
 
 class Entry:
-    def __init__(self, spec, timeout):
+    def __init__(self, spec, timeout, park=False):
         self.qid = "q" + uuid.uuid4().hex[:20]
         self.spec = spec
         self.t_enq = time.time()
         self.deadline = self.t_enq + timeout if timeout and timeout > 0 else None
-        self.state = "queued"          # queued -> creating -> done | failed; queued -> expired | cancelled
+        self.park = park               # on queue timeout keep the place for a retry (the /v1 route)
+        self.parked_until = None
+        # queued -> creating -> done | failed; queued -> expired | cancelled; queued -> parked -> queued | expired
+        self.state = "queued"
         self.sandbox = None            # the node's sandbox record once created
         self.error = None              # (http status, message) when failed or expired
         self.cancel = False            # delete asked while creating: delete it once created
@@ -38,8 +47,9 @@ class Entry:
 
 
 class Admission:
-    def __init__(self, gw, cores_per_sandbox, default_timeout):
+    def __init__(self, gw, cores_per_sandbox, default_timeout, retry_grace=120.0):
         self.gw = gw
+        self.retry_grace = float(retry_grace or 0)
         self.cps = float(cores_per_sandbox or 0)
         self.default_timeout = default_timeout
         self.cond = threading.Condition()
@@ -88,15 +98,23 @@ class Admission:
         self._changed(+1)
 
     # -- queue --------------------------------------------------------------------
-    def submit(self, spec, timeout=None):
-        """Queue a create (idempotent per request_id). -> Entry."""
+    def submit(self, spec, timeout=None, park=False):
+        """Queue a create (idempotent per request_id). -> Entry. A retry of a parked entry resumes it in place."""
         rid = spec.get("request_id")
+        timeout = self.default_timeout if timeout is None else timeout
         with self.cond:
             if rid and rid in self.by_rid and self.by_rid[rid] in self.entries:
                 e = self.entries[self.by_rid[rid]]
+                if e.state == "parked":
+                    e.state, e.parked_until, e.error = "queued", None, None
+                    e.deadline = time.time() + timeout if timeout and timeout > 0 else None
+                    e.ev = threading.Event()  # the waiters of the timed-out request have had their 503
+                    self.cond.notify_all()
+                    self.gw.log("queue_resume", qid=e.qid, position=self._position(e), waited=e.wait_secs())
+                    return e
                 if e.state not in ("expired", "cancelled", "failed"):
                     return e
-            e = Entry(dict(spec), self.default_timeout if timeout is None else timeout)
+            e = Entry(dict(spec), timeout, park)
             e.spec["labels"] = dict(e.spec.get("labels") or {}, **{QID_LABEL: e.qid})
             self.entries[e.qid] = e
             if rid:
@@ -110,6 +128,10 @@ class Admission:
             self.cond.notify_all()
         self.gw.log("queue_add", qid=e.qid, queued=len(self.queue))
         return e
+
+    def _position(self, e):
+        waiting = [x for x in self.queue if x.state == "queued"]
+        return waiting.index(e) + 1 if e in waiting else None
 
     def get(self, qid):
         with self.cond:
@@ -129,7 +151,7 @@ class Admission:
     def cancel(self, e):
         """Delete of a queued create: out of the queue now; a create already in flight is deleted when it lands."""
         with self.cond:
-            if e.state == "queued":
+            if e.state in ("queued", "parked"):
                 try:
                     self.queue.remove(e)
                 except ValueError:
@@ -146,9 +168,11 @@ class Admission:
 
     def stats(self):
         with self.cond:
-            oldest = self.queue[0].t_enq if self.queue else None
+            waiting = [e for e in self.queue if e.state == "queued"]
+            oldest = waiting[0].t_enq if waiting else None
             return {"cores_per_sandbox": self.cps, "cores": self.cores(), "capacity": self.capacity(),
-                    "running": self.running, "queued": len(self.queue),
+                    "running": self.running, "queued": len(waiting),
+                    "parked": sum(1 for e in self.queue if e.state == "parked"),
                     "creating": sum(1 for e in self.entries.values() if e.state == "creating"),
                     "oldest_wait_secs": round(time.time() - oldest, 1) if oldest else 0}
 
@@ -157,18 +181,29 @@ class Admission:
             with self.cond:
                 self.cond.wait(0.5)
                 now = time.time()
-                for e in [e for e in self.queue if e.deadline and now > e.deadline]:
-                    self.queue.remove(e)
-                    e.state, e.t_end = "expired", now
+                for e in [e for e in self.queue if e.state == "queued" and e.deadline and now > e.deadline]:
                     e.error = (503, "queued %.0f s without a free slot (capacity %s, running %d, queued %d)" % (
                         now - e.t_enq, self.capacity(), self.running, len(self.queue)))
+                    if e.park and self.retry_grace > 0:  # keep the place for a retry (module docstring)
+                        e.state, e.parked_until = "parked", now + self.retry_grace
+                        self.gw.log("queue_parked", qid=e.qid, waited=e.wait_secs(), grace=self.retry_grace)
+                    else:
+                        self.queue.remove(e)
+                        e.state, e.t_end = "expired", now
+                        self.gw.log("queue_expired", qid=e.qid, waited=e.wait_secs())
                     e.ev.set()
-                    self.gw.log("queue_expired", qid=e.qid, waited=e.wait_secs())
+                for e in [e for e in self.queue if e.state == "parked" and now > e.parked_until]:
+                    self.queue.remove(e)
+                    e.state, e.t_end = "expired", now
+                    self.gw.log("queue_dropped", qid=e.qid, reason="no retry within grace")
                 if now < self.pause_until:
                     continue
                 cap = self.capacity()
-                while self.queue and self.running < cap:
-                    e = self.queue.popleft()
+                while self.running < cap:
+                    e = next((x for x in self.queue if x.state == "queued"), None)
+                    if e is None:
+                        break
+                    self.queue.remove(e)
                     e.state = "creating"
                     self.running += 1
                     self.changed_at = now

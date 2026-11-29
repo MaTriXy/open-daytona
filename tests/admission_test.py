@@ -1,4 +1,5 @@
-"""CPU admission test, against a gateway whose capacity is small (e.g. 3: a 4-core node with --cores-per-sandbox 1.3).
+"""CPU admission test, against a gateway whose capacity is small (e.g. 3: a 4-core node with --cores-per-sandbox 1.3)
+and whose retry grace is short (--queue-retry-grace 6), so the v1 part sees a parked entry dropped within seconds.
 
 usage: python admission_test.py v1                      # stdlib client: FIFO, blocking, queue_timeout_sec, health
        python admission_test.py sdk                     # the installed daytona SDK, 0.x or 2.x: queued -> started,
@@ -103,6 +104,64 @@ def v1_suite():
     c.call("DELETE", "/v1/sandboxes?label=run=adm-q")
     c.call("DELETE", "/v1/sandboxes?label=run=adm-hold")
     check("health_drains", wait_for(lambda: adm()["running"] == 0 and adm()["queued"] == 0, 30), adm())
+    v1_retry_keeps_place(cap)
+
+
+def v1_retry_keeps_place(cap):
+    """A /v1 create whose queue timeout fires and is retried with the same request_id keeps its place: A (timed out,
+    retried) is admitted before B, which queued after A but never timed out. One nobody retries is dropped after the
+    grace window."""
+    held = fill(cap)
+    order, got = [], {}
+    lock = threading.Lock()
+    body = {"image": IMAGE, "cpu": 1, "memory": 1, "disk_gb": 1, "labels": {"run": "adm-r"}}
+
+    def run_a():
+        rid = uuid.uuid4().hex
+        try:
+            c.call("POST", "/v1/sandboxes", dict(body, request_id=rid, queue_timeout_sec=3), timeout=60)
+            got["a_first"] = "created"
+        except ApiError as e:
+            got["a_first"] = "%s %s" % (e.status, "queue_timeout" in str(e))
+        sb = c.call("POST", "/v1/sandboxes", dict(body, request_id=rid, queue_timeout_sec=300), timeout=600)
+        with lock:
+            order.append("A")
+            got["A"] = sb["id"]
+
+    def run_b():
+        sb = c.call("POST", "/v1/sandboxes", dict(body, request_id=uuid.uuid4().hex), timeout=600)
+        with lock:
+            order.append("B")
+            got["B"] = sb["id"]
+    ta = threading.Thread(target=run_a, daemon=True)
+    ta.start()
+    time.sleep(0.5)
+    tb = threading.Thread(target=run_b, daemon=True)
+    tb.start()
+    wait_for(lambda: "a_first" in got, 30)
+    time.sleep(1.0)
+    a = adm()
+    check("v1_timeout_then_retry_503", got.get("a_first") == "503 True", got.get("a_first"))
+    check("v1_retry_resumed_in_place", a["queued"] == 2 and a["parked"] == 0, a)
+    # C times out and is never retried: parked, then dropped after the grace window
+    try:
+        c.call("POST", "/v1/sandboxes", dict(body, request_id=uuid.uuid4().hex, queue_timeout_sec=2), timeout=60)
+    except ApiError:
+        pass
+    check("v1_unretried_parked", adm()["parked"] == 1, adm())
+    check("v1_unretried_dropped_after_grace", wait_for(lambda: adm()["parked"] == 0, 30) and adm()["queued"] == 2,
+          adm())
+    to_free = list(held)
+    c.delete(to_free.pop(0))
+    wait_for(lambda: len(order) >= 1, 120)
+    c.delete(to_free.pop(0))
+    wait_for(lambda: len(order) >= 2, 120)
+    check("v1_retried_entry_admitted_first", order == ["A", "B"], order)
+    for th in (ta, tb):
+        th.join(30)
+    c.call("DELETE", "/v1/sandboxes?label=run=adm-r")
+    c.call("DELETE", "/v1/sandboxes?label=run=adm-hold")
+    check("health_drains_after_retry", wait_for(lambda: adm()["running"] == 0 and adm()["queued"] == 0, 30), adm())
 
 
 async def sdk_suite():

@@ -157,8 +157,9 @@ takes a slot again without waiting, so starts can briefly push the running count
 as slots free:
 
 - `/v1` creates block while queued and return 503 with `queue_timeout: true` after the request's `queue_timeout_sec`,
-  or after the gateway's `--queue-timeout` (3000 s) when the request does not set one. `sbxclient` waits up to 3600 s
-  for a create, so it sees that 503, and retries it at the back of the queue.
+  or after the gateway's `--queue-timeout` (3000 s) when the request does not set one. The create keeps its place in
+  the queue for `--queue-retry-grace` (120 s): a retry with the same `request_id` in that window resumes at that
+  place, and one nobody retries is dropped. `sbxclient` and the RL adapter retry with the same `request_id`.
 - Daytona SDK 2.x gets the create back at once in state `queued` and waits for `started`. A create still queued after
   its `create_timeout_seconds` ends `destroyed`, which is what the SDK documents for that budget.
 - Daytona SDK 0.x sees `creating` until the sandbox starts. `CreateSandboxFromImageParams(queue_timeout=N)` bounds the

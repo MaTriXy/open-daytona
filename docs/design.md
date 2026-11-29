@@ -138,7 +138,10 @@ the wider set and every thread of its runsc processes is then narrowed with `sch
   the nodes' own sum of sandboxes plus starting minus stopped, which catches idle-TTL reaps and lost nodes. Every
   sandbox counts as one slot: the measured threshold is per sandbox, and counting keeps the queue free of
   head-of-line blocking by large requests. An admitted create that no node will take (503) goes back to the head of
-  the queue, and the queue is retried 2 s later. A Daytona-SDK create gets a queue id ("q..."), which it keeps after the sandbox exists; the
+  the queue, and the queue is retried 2 s later. A `/v1` create whose queue timeout fires is parked: its client gets
+  the 503, admission skips it, and a retry with the same `request_id` within `--queue-retry-grace` resumes it in
+  place. Without this, every client that retried after a timeout waited at the back a second time, which broke FIFO
+  order and stretched the wait tail in a 1,536-sandbox validation run. A Daytona-SDK create gets a queue id ("q..."), which it keeps after the sandbox exists; the
   sandbox carries it in a label, so it resolves again after a gateway restart.
 - Every 3 s it reads `/v1/health` from each daemon it knows (`--backends`, `--registry-dir`), each probe in its own
   thread so a slow daemon holds up nobody.
