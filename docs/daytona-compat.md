@@ -23,6 +23,12 @@ does; for create, the test checks that the sandbox runs and that its env vars an
 mapping. SDK 2.x's bundled 0.x client, `Daytona().v0`, always connects to Daytona's own service (its source passes
 that URL explicitly) and cannot be pointed here. Below, `d` is an `AsyncDaytona()` client.
 
+`tests/admission_test.py sdk` covers the admission queue with both SDKs, against a gateway forced to a capacity of
+3: a create that has to wait shows `creating` (0.x) or `queued` (2.x), then reaches `started` when a slot frees and
+runs commands; a 0.x `CreateSandboxFromImageParams(queue_timeout=3)` that runs out raises `DaytonaQueueTimeoutError`; a 2.x create still queued after
+`create_timeout_seconds` comes back `destroyed`; and a queued create deleted through the SDK leaves the queue (0.x:
+found by its labels after a client-side create timeout, as Harbor's cleanup does). 6 of 6 checks pass with each SDK.
+
 ## SDK 0.x
 
 | SDK call | behavior here | tested |
@@ -75,6 +81,10 @@ was not run against this layer, and its SSH-access and network-settings calls ar
   `SBX_DAEMON_ARGS`.
 - Log streaming: the pool's `/v1` API returns a command's output when the command ends, so the 0.x WebSocket and the
   v2 SSE stream both deliver the whole output at that point.
+- Admission: with the gateway's CPU admission on (the default), every SDK create gets a queue id ("q...") that names
+  the sandbox from then on. A create is held up to 25 s (2.x: up to `wait_seconds`) and then answers with its current
+  state; the SDK polls on. Queued creates appear in `list`/`search` with their labels, so they can be found and
+  deleted. A 0.x SDK create waits 60 s by default; raise its `timeout` when the pool may queue.
 
 ## Not supported
 

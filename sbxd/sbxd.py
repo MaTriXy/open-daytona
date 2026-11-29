@@ -1700,6 +1700,7 @@ class Server:
                 "cgroup_nonfile_bytes": self.cg_bytes, "used_bytes": used,
                 "free_bytes": self.mem_alloc - used - self.reserve - self.starting * SRV.a.start_reserve_mb * (1 << 20),
                 "n_sandboxes": len(self.sandboxes), "starting": self.starting, "n_cpus": len(self.cpus),
+                "n_stopped": sum(1 for sb in list(self.sandboxes.values()) if sb.meta.get("stopped")),
                 "cpu_requested": sum(self.pins.values()),
                 "max_sandboxes": self.a.max_sandboxes, "loadavg": open("/proc/loadavg").read().split()[:3],
                 "warming": {k: v for k, v in self.warming.items() if k != "t0"} if self.warming else None,
@@ -2184,7 +2185,9 @@ def route(method, parts, q, body):
     if len(p) >= 2 and p[0] == "sandboxes":
         sid = p[1]
         if len(p) == 2 and method == "DELETE":
-            return {"deleted": SRV.delete(sid, "api")}
+            sb = SRV.sandboxes.get(sid)
+            was_stopped = bool(sb and sb.meta.get("stopped"))
+            return {"deleted": SRV.delete(sid, "api"), "stopped": was_stopped}
         sb = SRV.get(sid)
         if len(p) == 2 and method == "GET":
             return sb.describe()

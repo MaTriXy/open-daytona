@@ -17,7 +17,11 @@ docs/api.md):
                               the same sandbox.
   /v1/sandboxes/<id>/...      forwarded to the node named by the id's prefix (j<job>); unknown node -> 410.
   GET  /v1/sandboxes, DELETE /v1/sandboxes?label=k=v   fanned out to every live node.
-  GET  /v1/health             the nodes, their capacity and totals.
+  GET  /v1/health             the nodes, their capacity and totals, and the admission queue.
+
+CPU admission (admission.py, --cores-per-sandbox, default 0.8; 0 = off): at most floor(live cores / that) sandboxes run;
+further creates wait in a FIFO queue. A /v1 create blocks while queued (body `queue_timeout_sec`, else --queue-timeout,
+then 503); the Daytona layers answer at once with a queued/creating sandbox that the SDK polls.
   POST /v1/prebuild           {path}: every live node makes the images of that task list present (ImageCache.prebuild);
                               a node is not given creates while it is warming or draining.
   /api/..., /api/v2/...       the Daytona-SDK compatibility layers for SDK 0.x (daytona_compat.py: DAYTONA_API_URL=
@@ -31,6 +35,7 @@ import argparse, collections, glob, hashlib, hmac, http.client, http.server, jso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daytona_compat  # noqa: E402
 import daytona_v2  # noqa: E402
+import admission  # noqa: E402
 
 # Slow-node grace. A node whose daemon stops answering health is slow, not gone: its requests are still forwarded, and
 # a forward that fails comes back as a retryable 503. It is gone (requests get 410, its sandboxes lost) only after
@@ -132,6 +137,10 @@ class Gateway:
         self.sticky = collections.OrderedDict()  # request_id -> node key
         self.pool = Pool()
         self.counters = collections.Counter()
+        self.adm = admission.Admission(self, a.cores_per_sandbox, a.queue_timeout)
+
+    def log(self, msg, **kv):
+        LOG(msg, **kv)
 
     def auth_headers(self, extra=None):
         h = {"Authorization": "Bearer " + self.token}
@@ -199,6 +208,12 @@ class Gateway:
                     elif silent > 15 and not n.get("slow"):
                         n["slow"] = True
                         LOG("node_slow", key=k, silent_secs=round(silent, 1))
+                live = [v for v in self.nodes.values() if time.time() - v["at"] < 15]
+                complete = all(v["at"] >= t for v in live)  # every live node answered in this round
+                used = sum(int(v["health"].get("n_sandboxes") or 0) + int(v["health"].get("starting") or 0)
+                           - int(v["health"].get("n_stopped") or 0) for v in live)
+            if complete:
+                self.adm.reconcile(used, t)
             time.sleep(max(0.5, 3 - (time.time() - t)))
 
     def live(self):
@@ -212,11 +227,49 @@ class Gateway:
             return 410, "application/json", json.dumps({"error": "sandbox node %s is gone" % key}).encode()
         h = self.auth_headers({"Content-Type": ctype} if ctype else None)
         try:
-            return self.pool.request(n["addr"], method, path, body, h, timeout)
+            out = self.pool.request(n["addr"], method, path, body, h, timeout)
+            if out[0] == 200 and self.adm.enabled:
+                self._count(method, path, out[2])
+            return out
         except Exception as e:  # slow or briefly unreachable: the client retries (requests are idempotent)
             self.counters["node_unreachable"] += 1
             return 503, "application/json", json.dumps({"error": "node %s slow or unreachable: %r" % (key, e),
                                                          "retryable": True}).encode()
+
+    def _count(self, method, path, data):
+        """Keep admission's running count in step with deletes, stops and starts that went through."""
+        parts = [p for p in urllib.parse.urlparse(path).path.split("/") if p]
+        if parts[:2] != ["v1", "sandboxes"]:
+            return
+        try:
+            res = json.loads(data)
+        except ValueError:
+            return
+        if method == "DELETE" and len(parts) == 3 and res.get("deleted") and not res.get("stopped"):
+            self.adm.freed()
+        elif method == "DELETE" and len(parts) == 2:  # by label: corrected by the next health round
+            self.adm._changed(0)
+        elif method == "POST" and parts[3:] == ["stop"]:
+            self.adm.freed()
+        elif method == "POST" and parts[3:] == ["start"]:
+            self.adm.taken()
+
+    def admit_create(self, body_bytes):
+        """A /v1 create through admission: queue it, block until it is created (or fails), or until its queue
+        timeout (body `queue_timeout_sec`, else --queue-timeout) -> 503."""
+        if not self.adm.enabled:
+            return self.create(body_bytes)
+        spec = json.loads(body_bytes or b"{}")
+        qt = spec.pop("queue_timeout_sec", None)
+        e = self.adm.submit(spec, timeout=float(qt) if qt is not None else None)
+        e.ev.wait()
+        if e.state == "done":
+            return 200, "application/json", json.dumps(dict(e.sandbox, admission_wait_secs=e.wait_secs())).encode()
+        status, msg = e.error or (503, "create cancelled")
+        out = {"error": msg}
+        if e.state == "expired":
+            out.update(queue_timeout=True, retryable=True)
+        return status, "application/json", json.dumps(out).encode()
 
     def create(self, body_bytes):
         t_in = time.time()
@@ -346,9 +399,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, {"nodes": {k: dict(v["health"], addr="%s:%d" % v["addr"],
                                                           age=round(time.time() - v["at"], 1))
                                                   for k, v in live.items()},
-                                        "totals": dict(tot), "counters": dict(GW.counters)})
+                                        "totals": dict(tot), "counters": dict(GW.counters),
+                                        "admission": GW.adm.stats() if GW.adm.enabled else None})
             if parts == ["v1", "sandboxes"] and method == "POST":
-                st, ct, data = GW.create(body)
+                st, ct, data = GW.admit_create(body)
                 return self._send(st, data, ct)
             if parts == ["v1", "prebuild"] and method == "POST":
                 out = {}
@@ -412,6 +466,11 @@ def main():
                     help="base URL clients use to reach this gateway, for the Daytona layer's toolbox URLs "
                          "(default: http://<Host header of the request>)")
     ap.add_argument("--no-daytona-api", action="store_true", help="turn off the Daytona-SDK layer under /api")
+    ap.add_argument("--cores-per-sandbox", type=float,
+                    default=float(os.environ.get("SBX_GW_CORES_PER_SANDBOX", "0.8")),
+                    help="CPU admission: run at most floor(live cores / this) sandboxes and queue other creates; 0 = off")
+    ap.add_argument("--queue-timeout", type=float, default=float(os.environ.get("SBX_GW_QUEUE_TIMEOUT", "3000")),
+                    help="seconds a create may wait in the admission queue unless the request sets its own")
     ap.add_argument("--log", default=None)
     a = ap.parse_args()
     if not a.backends and not a.registry_dir:

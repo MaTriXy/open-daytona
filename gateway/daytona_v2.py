@@ -45,7 +45,7 @@ def _sandbox(desc, toolbox_url):
     labels = {k: v for k, v in (desc.get("labels") or {}).items() if k not in dc.HIDDEN}
     image = desc.get("image")
     out = {
-        "id": desc["id"], "class": "linux", "name": labels.get("name") or desc["id"],
+        "id": dc.public_id(desc), "class": "linux", "name": labels.get("name") or dc.public_id(desc),
         "status": WIRE_STATUS[dc.state_of(desc)], "cpu": float(desc.get("cpu") or 1), "cores_max": float(desc.get("cpu") or 1),
         "memory_mib": int(desc.get("memory_gb") or 1) * 1024, "disk_mib": int(desc.get("disk_gb") or 1) * 1024,
         "labels": labels, "port_map": [], "region_id": "local", "persistent": True, "user": "root",
@@ -92,11 +92,37 @@ def _create(gw, body, headers, toolbox_url):
         spec["idle_ttl_sec"] = int(life["idle_expiry_seconds"])
     if life.get("timeout_seconds"):
         spec["ttl_sec"] = int(life["timeout_seconds"])
+    if gw.adm.enabled:
+        # create_timeout_seconds: the server's budget for reaching running before it deletes the sandbox (-1: the
+        # server maximum, here no limit). The request is held up to wait_seconds (at most CREATE_HOLD).
+        ct_s = b.get("create_timeout_seconds")
+        timeout = None if ct_s is None else (0 if int(ct_s) < 0 else int(ct_s))
+        hold = min(float(b.get("wait_seconds", 60)), dc.CREATE_HOLD)
+        e = dc.submit(gw, spec, timeout, hold)
+        if e.state == "done":
+            return _ok(_sandbox(e.sandbox, toolbox_url))
+        if e.state == "failed":
+            st = 400 if e.error[0] == 422 else e.error[0]
+            return _err(st, CODES.get(st, "INTERNAL_SERVER_ERROR"), e.error[1])
+        return _ok(dict(_entry_sandbox(e, toolbox_url), wait_cap_seconds=hold))
     st, ct, out = gw.create(json.dumps(spec).encode())
     if st != 200:
         return _err(400 if st == 422 else st, CODES.get(400 if st == 422 else st, "INTERNAL_SERVER_ERROR"),
                     out.decode("utf-8", "replace")[:1000])
     return _ok(_sandbox(json.loads(out), toolbox_url))
+
+
+def _entry_sandbox(e, toolbox_url):
+    """A create not (yet) a sandbox, on the v2 wire: `queued` while it waits for a slot, `pending` while it is
+    created, `deleted` once its create timeout ran out (the server deletes it, as the SDK documents), `failed`."""
+    out = _sandbox(dc.entry_desc(e), toolbox_url)
+    out["status"] = {"queued": "queued", "creating": "pending", "expired": "deleted", "cancelled": "deleted",
+                     "failed": "failed"}[e.state]
+    if e.deadline:
+        out["create_timeout_at"] = _iso(e.deadline)
+    if e.error:
+        out["error"] = e.error[1]
+    return out
 
 
 def _search(gw, query, toolbox_url, search):
@@ -109,6 +135,8 @@ def _search(gw, query, toolbox_url, search):
     out, _ = gw.fanout("GET", "/v1/sandboxes")
     items = [_sandbox(d, toolbox_url) for o in out for d in o.get("sandboxes", [])
              if all((d.get("labels") or {}).get(k) == v for k, v in want.items())]
+    items += [_entry_sandbox(e, toolbox_url) for e in dc.queued_entries(gw)
+              if all((e.spec.get("labels") or {}).get(k) == v for k, v in want.items())]
     if search:  # GET /sandboxes/search answers a search page; GET /sandboxes a plain list
         return _ok({"sandboxes": items, "total": len(items), "total_relation": "eq", "next_cursor": None})
     return _ok({"items": items, "next_cursor": None})
@@ -146,7 +174,21 @@ def main_api(gw, method, parts, query, body, headers, toolbox_url):
             rec = _images.get(parts[1])
         return _ok(_image(parts[1], rec)) if rec else _err(404, "NOT_FOUND", "image %s not found" % parts[1])
     if len(parts) >= 2 and parts[0] == "sandboxes":
-        sid, sub = parts[1], parts[2:]
+        sid, e = dc.resolve(gw, parts[1])
+        sub = parts[2:]
+        if sid is None and e is not None and not sub and method == "GET" and query.get("wait"):
+            # the SDK's wait: hold until the create leaves the queue, up to timeout_ms (at most CREATE_HOLD)
+            e.ev.wait(min(dc.CREATE_HOLD, int(query.get("timeout_ms") or 0) / 1000.0))
+            sid, e = dc.resolve(gw, parts[1])
+        if sid is None:
+            if e is None or (e.state == "cancelled" and not sub and method == "GET"):
+                return _err(404, "NOT_FOUND", "sandbox %s not found" % parts[1])
+            if not sub and method == "DELETE":
+                gw.adm.cancel(e)
+                return _ok({"id": parts[1], "status": "deleted"})
+            if not sub and method == "GET":
+                return _ok(_entry_sandbox(e, toolbox_url))
+            return _err(409, "CONFLICT", "sandbox %s is not running yet (%s)" % (parts[1], e.state))
         if not sub and method == "DELETE":
             st, out = dc._v1(gw, "DELETE", sid)
             if st in (404, 410):
@@ -370,7 +412,11 @@ def handle(gw, method, raw_path, headers, body, public_url):
     toolbox_url = base + "/api/v2/toolbox"
     try:
         if parts[:1] == ["toolbox"] and len(parts) >= 3:
-            sid, rest = parts[1], parts[2:]
+            sid, e = dc.resolve(gw, parts[1])
+            rest = parts[2:]
+            if sid is None:
+                return _err(404 if e is None else 409, "NOT_FOUND" if e is None else "CONFLICT",
+                            "sandbox %s is not running" % parts[1])
             res = processes(gw, method, sid, rest, query, body) if rest[0] == "processes" else \
                 files(gw, method, sid, rest, query, body, headers) if rest[0] == "files" else None
             return res or _err(501, "NOT_IMPLEMENTED", "not supported by open-daytona: toolbox %s /%s" % (

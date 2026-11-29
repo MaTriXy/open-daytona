@@ -132,6 +132,14 @@ the wider set and every thread of its runsc processes is then narrowed with `sch
 
 ## Gateway
 
+- CPU admission (`gateway/admission.py`, separate from the daemon's memory admission above): the gateway keeps a count of running sandboxes and admits queued creates in
+  FIFO order while it is below floor(live cores / `--cores-per-sandbox`). Deletes, stops and starts that pass through
+  it adjust the count at once; after every probe round that began after the last such change, the count is reset to
+  the nodes' own sum of sandboxes plus starting minus stopped, which catches idle-TTL reaps and lost nodes. Every
+  sandbox counts as one slot: the measured threshold is per sandbox, and counting keeps the queue free of
+  head-of-line blocking by large requests. An admitted create that no node will take (503) goes back to the head of
+  the queue, and the queue is retried 2 s later. A Daytona-SDK create gets a queue id ("q..."), which it keeps after the sandbox exists; the
+  sandbox carries it in a label, so it resolves again after a gateway restart.
 - Every 3 s it reads `/v1/health` from each daemon it knows (`--backends`, `--registry-dir`), each probe in its own
   thread so a slow daemon holds up nobody.
 - Placement: a create goes to the live node with the lowest load, `max(memory share charged, requested cores /

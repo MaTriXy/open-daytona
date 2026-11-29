@@ -21,6 +21,8 @@ itself, and puts one HTTP gateway in front of the whole pool:
   so each image is built once per pool.
 - A gateway that places sandboxes on the least-loaded node, preferring one that already has the image, and keeps routing to a node that stops answering for a
   grace period, so a briefly overloaded node keeps its sandboxes.
+- CPU admission: the gateway runs at most floor(live cores / `--cores-per-sandbox`) sandboxes, 0.8 core each by
+  default, and queues further creates in FIFO order.
 - Slurm pilot scripts that turn ordinary jobs into sandbox capacity.
 - Daytona-SDK compatibility layers for both protocols of the official `daytona` Python SDK, tested unmodified
   through the async client at versions 0.234.0 and 2.3.0: create from an image or a Dockerfile without local files, exec, sessions that keep
@@ -148,13 +150,31 @@ crashed rollout workers. Stopping a sandbox checkpoints it to the node's disk an
 started; starting it restores it with its files. The checkpoint takes node disk about the size of the sandbox's memory, and
 a sandbox left stopped is deleted after `--stopped-ttl` (one day by default).
 
+The gateway admits at most floor(live cores / `--cores-per-sandbox`) running sandboxes; the default of 0.8 core per
+sandbox is where timing-sensitive tests and RL rewards matched Daytona, and 0 turns admission off. Each running
+sandbox takes one slot whatever its `cpu`, from create until it is deleted or stopped. Starting a stopped sandbox
+takes a slot again without waiting, so starts can briefly push the running count past capacity. Creates beyond capacity wait in one FIFO queue and are admitted in order
+as slots free:
+
+- `/v1` creates block while queued and return 503 with `queue_timeout: true` after the request's `queue_timeout_sec`,
+  or after the gateway's `--queue-timeout` (3000 s) when the request does not set one. `sbxclient` waits up to 3600 s
+  for a create, so it sees that 503, and retries it at the back of the queue.
+- Daytona SDK 2.x gets the create back at once in state `queued` and waits for `started`. A create still queued after
+  its `create_timeout_seconds` ends `destroyed`, which is what the SDK documents for that budget.
+- Daytona SDK 0.x sees `creating` until the sandbox starts. `CreateSandboxFromImageParams(queue_timeout=N)` bounds the
+  wait in seconds, and when it runs out the SDK raises `DaytonaQueueTimeoutError`. Raise `create`'s `timeout` above
+  its 60 s default when the pool may queue.
+- `GET /v1/health` reports, under `admission`, the capacity, `running` (which includes creates being made), `queued`
+  and the oldest wait; free slots are capacity minus running.
+
 ## Known gaps
 
 - No inbound ports: nothing outside a sandbox can connect to a service inside it, so there are no preview links.
 - No Docker-in-Docker, so no docker compose tasks.
 - No GPU sandboxes; a create asking for a GPU fails.
 - CPU is limited by core pinning, not a quota: a `cpu=1` sandbox runs on 4 cores it shares with other sandboxes, so
-  it gets up to 4 cores when they are idle and less than 1 under load.
+  it gets up to 4 cores when they are idle. Admission keeps the pool at no fewer than `--cores-per-sandbox` cores
+  (0.8) per running sandbox when it is full; no single sandbox is guaranteed that share.
 - The polling memory limit can overshoot by about 8% before the kill lands. Fork-heavy work also takes more memory
   under gVisor than under Linux, so such a task can be killed here while it fits elsewhere.
 - Dockerfile coverage: one FROM stage; no `ADD <url>`, archive auto-extraction, zstd layers or `COPY --chmod`.
@@ -175,6 +195,9 @@ concurrently through the gateway on CPU nodes with 294 cores in total:
 | errors | 0 |
 | create time, p50 | 4.0 s |
 | exec round trip, p50 | 0.14 s |
+
+That run, before admission control, gave each sandbox about 0.19 core: timing-sensitive tests failed and RL rewards
+drifted from Daytona at that density, and matched Daytona at about 0.8 core per sandbox, the admission default.
 
 ## Record and replay
 

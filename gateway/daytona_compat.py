@@ -16,7 +16,9 @@ import base64, collections, email.parser, email.policy, hashlib, json, re, shlex
 
 ENV_LABEL = "open-daytona.env"      # reserved label: JSON of the sandbox env vars given at create
 NAME_LABEL = "open-daytona.name"    # reserved label: the name given at create
-HIDDEN = (ENV_LABEL, NAME_LABEL)
+QID_LABEL = "open-daytona.qid"      # reserved label: the queue id a sandbox was created under (admission.py)
+HIDDEN = (ENV_LABEL, NAME_LABEL, QID_LABEL)
+CREATE_HOLD = 25.0                   # longest a create request is held waiting for a queued sandbox
 NO_TIMEOUT = 7 * 86400               # a Daytona command without a timeout; /v1 requires one
 SEP = "\n__open_daytona_stderr_%s__\n"
 _lock = threading.Lock()
@@ -122,10 +124,49 @@ def lifecycle(gw, sid, action):
     return json.loads(out)
 
 
+def public_id(desc):
+    """The id clients know a sandbox by: its queue id when it was created through admission, else its pool id."""
+    return (desc.get("labels") or {}).get(QID_LABEL) or desc["id"]
+
+
+def resolve(gw, sid):
+    """A client's sandbox id -> (pool id or None, admission entry or None). A queue id ("q...") names a create that
+    went through admission: its pool id once created, None while it is queued or creating (the entry tells which).
+    After a gateway restart the queue id is found again by its label on the sandbox."""
+    if not sid.startswith("q") or not gw.adm.enabled:
+        return sid, None
+    e = gw.adm.get(sid)
+    if e is None:
+        out, _ = gw.fanout("GET", "/v1/sandboxes?" + urllib.parse.urlencode({"label": QID_LABEL + "=" + sid}))
+        for o in out:
+            for d in o.get("sandboxes", []):
+                return d["id"], gw.adm.remember(sid, d)
+        return None, None
+    if e.state == "done":
+        return e.sandbox["id"], e
+    return None, e
+
+
+def entry_desc(e):
+    """A describe()-like record for a create still in the admission queue, from its request."""
+    sp = e.spec
+    return {"id": e.qid, "labels": sp.get("labels") or {}, "cpu": sp.get("cpu"), "memory_gb": sp.get("memory"),
+            "disk_gb": sp.get("disk_gb"), "image": sp.get("image"), "created": e.t_enq, "last_active": e.t_enq,
+            "network_block_all": sp.get("network_block_all"),
+            "lost": e.error[1] if e.error and e.state == "failed" else None}
+
+
+def submit(gw, spec, timeout, hold):
+    """Queue a create through admission and wait up to `hold` s for it. -> the entry."""
+    e = gw.adm.submit(spec, timeout=timeout)
+    e.ev.wait(hold)
+    return e
+
+
 def _dto(desc, toolbox_url, state="started"):
     labels = {k: v for k, v in (desc.get("labels") or {}).items() if k not in HIDDEN}
     return {
-        "id": desc["id"], "organizationId": "open-daytona", "name": (desc.get("labels") or {}).get(NAME_LABEL) or desc["id"],
+        "id": public_id(desc), "organizationId": "open-daytona", "name": (desc.get("labels") or {}).get(NAME_LABEL) or public_id(desc),
         "snapshot": desc.get("image"), "user": "root", "env": _sandbox_env(desc), "labels": labels,
         "public": False, "networkBlockAll": bool(desc.get("network_block_all")), "kvm": False, "target": "local",
         "cpu": int(desc.get("cpu") or 1), "gpu": 0, "memory": int(desc.get("memory_gb") or 1),
@@ -168,11 +209,31 @@ def _create(gw, body, toolbox_url):
     spec["idle_ttl_sec"] = (15 * 60 if stop is None else (int(stop) * 60 if int(stop) > 0 else NO_TIMEOUT))
     if b.get("ttlMinutes"):
         spec["ttl_sec"] = int(b["ttlMinutes"]) * 60
+    if gw.adm.enabled:
+        # queueTimeout: seconds the create may wait for a slot before it is destroyed (as Daytona's queue timeout)
+        e = submit(gw, spec, float(b["queueTimeout"]) if b.get("queueTimeout") else None, CREATE_HOLD)
+        if e.state == "done":
+            return _ok(_dto(e.sandbox, toolbox_url))
+        if e.state == "failed":
+            return _err(400 if e.error[0] == 422 else e.error[0], e.error[1])
+        return _ok(_entry_dto(e, toolbox_url))
     st, ct, out = gw.create(json.dumps(spec).encode())
     if st != 200:
         msg = out.decode("utf-8", "replace")[:1000]
         return _err(400 if st == 422 else st, msg)
     return _ok(_dto(json.loads(out), toolbox_url))
+
+
+def _entry_dto(e, toolbox_url):
+    """A create not (yet) a sandbox: `creating` while queued or being created, `destroyed` once its queue timeout
+    ran out (with queueTimedOutAt, which the SDK reports as such) or it was deleted, `error` if it failed."""
+    state = {"queued": "creating", "creating": "creating", "expired": "destroyed", "cancelled": "destroyed",
+             "failed": "error"}[e.state]
+    dto = _dto(entry_desc(e), toolbox_url, state)
+    if e.state == "expired":
+        dto["queueTimedOutAt"] = _iso(e.t_end)
+        dto["errorReason"] = e.error[1]
+    return dto
 
 
 def _list(gw, query, toolbox_url):
@@ -187,8 +248,18 @@ def _list(gw, query, toolbox_url):
     for o in out:
         for d in o.get("sandboxes", []):
             if all((d.get("labels") or {}).get(k) == v for k, v in want.items()):
-                items.append(_dto(d, toolbox_url))
+                items.append(_dto(d, toolbox_url, state_of(d)))
+    for e in queued_entries(gw):  # creates still waiting for a slot are listed too, so a client can find them
+        if all((e.spec.get("labels") or {}).get(k) == v for k, v in want.items()):
+            items.append(_entry_dto(e, toolbox_url))
     return _ok({"items": items, "nextCursor": None})
+
+
+def queued_entries(gw):
+    if not gw.adm.enabled:
+        return []
+    with gw.adm.cond:
+        return [e for e in gw.adm.entries.values() if e.state in ("queued", "creating")]
 
 
 def main_api(gw, method, parts, query, body, toolbox_url):
@@ -200,8 +271,21 @@ def main_api(gw, method, parts, query, body, toolbox_url):
         return _err(501, "build contexts (Image with local files) are not supported; use a registry image or a "
                          "Dockerfile without local COPY/ADD sources")
     if len(parts) >= 2 and parts[0] == "sandbox":
-        sid = parts[1]
+        sid, e = resolve(gw, parts[1])
         sub = parts[2:]
+        if sid is None:  # a queued create, or one that never became a sandbox
+            if e is None:
+                return _err(404, "Sandbox with ID or name %s not found" % parts[1])
+            if not sub and method == "DELETE":
+                gw.adm.cancel(e)
+                dto = _entry_dto(e, toolbox_url)
+                dto.update(state="destroyed", desiredState="destroyed")
+                return _ok(dto)
+            if not sub and method == "GET":
+                return _ok(_entry_dto(e, toolbox_url))
+            if sub == ["toolbox-proxy-url"] and method == "GET":
+                return _ok({"url": toolbox_url})
+            return _err(409, "sandbox %s is not running yet (%s)" % (parts[1], e.state))
         if not sub and method == "DELETE":  # answers with the sandbox, as Daytona does
             dto = _dto(_describe(gw, sid), toolbox_url, "destroyed")
             _v1(gw, "DELETE", sid)
@@ -504,7 +588,10 @@ def handle(gw, method, raw_path, headers, body, public_url):
     toolbox_url = base + "/api/toolbox"
     try:
         if parts[:1] == ["toolbox"] and len(parts) >= 3:
-            return toolbox(gw, method, parts[1], parts[2:], query, body, headers)
+            sid, e = resolve(gw, parts[1])
+            if sid is None:
+                return _err(404 if e is None else 409, "sandbox %s is not running" % parts[1])
+            return toolbox(gw, method, sid, parts[2:], query, body, headers)
         return main_api(gw, method, parts, query, body, toolbox_url)
     except CompatError as e:
         return _err(e.status, str(e))
