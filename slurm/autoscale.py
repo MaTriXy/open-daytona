@@ -23,6 +23,9 @@ memory (scontrol). Then (decide(), which tests/autoscale_test.py covers):
   load.
 - Retire: a pilot within RETIRE minutes of its walltime is drained, so its sandboxes end before Slurm kills it, and
   (if a baseline slot) replaced at once.
+A pilot it submitted that ends within FAILED_START minutes without its daemon ever reaching the gateway counts as a
+failed start: its node is excluded from submits for a day and its partition cools down, so a broken node or setting
+cannot make it resubmit every tick.
 Cancels touch only pilots of this pool: entries of its registry and jobs this scaler submitted (STATE file).
 Assumes the gateway reaches the daemons directly (no relay): a replacement may reuse a retiring pilot's slot.
 
@@ -31,6 +34,7 @@ env (flag): SBX_AS_GATEWAY (--gateway, http://127.0.0.1:8790), SBX_AS_BASELINE (
   for partitions with different limits; keep each over RETIRE), SBX_AS_PARTITIONS
   (SBX_PARTITION: in order of preference), SBX_AS_CEILING (300), SBX_AS_UP (0.7), SBX_AS_DOWN (0.5), SBX_AS_IDLE_MIN
   (30), SBX_AS_PENDING_MAX_MIN (5), SBX_AS_COOLDOWN_MIN (10), SBX_AS_RETIRE_MIN (40), SBX_AS_INTERVAL (15),
+  SBX_AS_FAILED_START_MIN (5),
   SBX_AS_YIELD_TO (regex on job names; empty: yield to nothing). Log: $SBX_LOGS/autoscale.jsonl. State (the jobs it
   submitted): $SBX_LOGS/autoscale-state.json.
 Python 3.9+, standard library only.
@@ -289,8 +293,25 @@ class Scaler:
         jobs = our_jobs()
         reg = self.reg_entries()
         mine = set(reg) | set(self.state["submitted"])
-        self.state["submitted"] = {j: v for j, v in self.state["submitted"].items() if j in jobs}
         nodes = h.get("nodes") or {}
+        for j, v in list(self.state["submitted"].items()):
+            if j in jobs:
+                if "j" + j in nodes:
+                    v["live"] = True
+                continue
+            del self.state["submitted"][j]
+            if v.get("live"):
+                continue
+            f = (sh("sacct", "-n", "-X", "-P", "-j", j, "-o", "NodeList,ElapsedRaw").strip().split("|") + ["", ""])[:2]
+            node, elapsed = f[0], int(f[1]) if f[1].isdigit() else 0
+            ran = node not in ("", "None", "None assigned")   # a job cancelled while queued ran nowhere
+            if ran and elapsed < a.failed_start_min * 60:
+                self.mem.setdefault("cooldown", {})[v.get("part")] = now + a.cooldown_min * 60
+                self.state.setdefault("bad_nodes", {})[node] = now + 86400
+                self.log("pilot_failed_start", job=j, node=node, part=v.get("part"),
+                         log=os.path.join(os.environ["SBX_LOGS"], "pilot-%s.out" % j))
+        self.state["bad_nodes"] = {n: t for n, t in self.state.get("bad_nodes", {}).items() if t > now}
+        bad_nodes = set(self.state["bad_nodes"])
         pilots = []
         for j in sorted(mine & set(jobs)):
             q, e = jobs[j], reg.get(j, {})
@@ -315,7 +336,7 @@ class Scaler:
         for p in sorted(yield_parts):
             yield_nodes |= set(sh("sinfo", "-h", "-p", p, "-N", "-o", "%N").split())
         ec, em = shape(a.shape)
-        fits = nodes_room(a.partitions, ec, em, hostnames(os.environ.get("SBX_EXCLUDE", "")) | yield_nodes)
+        fits = nodes_room(a.partitions, ec, em, hostnames(os.environ.get("SBX_EXCLUDE", "")) | yield_nodes | bad_nodes)
         acts = decide(now, pilots, adm, a, yield_parts, fits, self.mem)
         summary = {"running": adm["running"], "queued": adm["queued"], "capacity": adm.get("capacity"),
                    "pilots": {p["job"]: "%s%s%s%s used=%s" % (p["state"][0], "/live" if p["live"] else "",
@@ -327,7 +348,7 @@ class Scaler:
             self.log("tick", **summary)
             self.last_summary = summary
         for act in acts:
-            self.do(act, mine, yield_nodes)
+            self.do(act, mine, yield_nodes | bad_nodes)
         self.save()
 
     def do(self, act, mine, yield_nodes):
@@ -354,7 +375,7 @@ class Scaler:
             self.state["submitted"][job] = {"slot": slot, "at": time.time(), "part": part, "cores": cores}
             self.save()
             self.log("submit", job=job, slot=slot, cores=cores, mem_gb=mem_gb, part=part, time=wall,
-                     exclude_add=len(yield_nodes))
+                     exclude_add=sorted(yield_nodes))
         elif kind == "cancel":
             _, job, why = act
             if job not in mine:   # never touch a job that is not this pool's
@@ -391,6 +412,7 @@ def main():
     ap.add_argument("--cooldown-min", type=float, default=float(E("SBX_AS_COOLDOWN_MIN", "10")))
     ap.add_argument("--retire-min", type=float, default=float(E("SBX_AS_RETIRE_MIN", "40")))
     ap.add_argument("--interval", type=float, default=float(E("SBX_AS_INTERVAL", "15")))
+    ap.add_argument("--failed-start-min", type=float, default=float(E("SBX_AS_FAILED_START_MIN", "5")))
     ap.add_argument("--yield-to", default=E("SBX_AS_YIELD_TO", ""))
     ap.add_argument("--once", action="store_true", help="one tick, then exit")
     ap.add_argument("--dry-run", action="store_true", help="log the actions instead of taking them")
