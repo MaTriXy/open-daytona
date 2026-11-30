@@ -60,7 +60,7 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
 
 | method and path | body | returns |
 |---|---|---|
-| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state, `n_stopped`. Gateway: every live node's health plus totals, and `admission`: `cores_per_sandbox`, `cores` (live nodes' sandbox cores), `capacity`, `running` (counting creates in flight), `creating` (creates in flight), `queued`, `parked` (timed-out creates holding their place for a retry), `oldest_wait_secs` |
+| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state, `n_stopped`. Gateway: every live node's health (with `drain`: its registry entry says drain, so it gets no new creates) plus totals, and `admission`: `cores_per_sandbox`, `cores` (live nodes' sandbox cores), `capacity` (floor of the cores of undrained nodes / `cores_per_sandbox`, plus the sandboxes on drained ones), `running` (counting creates in flight), `creating` (creates in flight), `queued`, `parked` (timed-out creates holding their place for a retry), `oldest_wait_secs` |
 | `GET /v1/stats` (daemon) | | per-sandbox memory, time-averaged and peak |
 | `POST /v1/prebuild` | `{"path": <jsonl of task rows, or a directory of *.json specs>}` | starts building or importing every image listed; a node takes no creates until it is done |
 

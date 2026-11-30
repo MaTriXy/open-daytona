@@ -1,0 +1,14 @@
+# ~/.config/systemd/user/open-daytona-autoscale.service on the host that runs the gateway (docs/trial.md, step 5b).
+# Replace /path/to/open-daytona; PATH must reach sbatch, squeue, scancel, sinfo and scontrol. common.sh loads the
+# checkout's open-daytona.env (SBX_AS_* settings) before the scaler starts.
+[Unit]
+Description=open-daytona autoscaler (elastic pilots)
+
+[Service]
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c '. /path/to/open-daytona/slurm/common.sh && exec python3 -I /path/to/open-daytona/slurm/autoscale.py'
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

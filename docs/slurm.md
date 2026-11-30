@@ -5,8 +5,9 @@
 2. Copy `slurm/open-daytona.env.example` to `$SBX_HOME/open-daytona.env` and set what differs on your cluster:
    node-local scratch, partition and walltime, which node address to listen on, the port range, and optionally a
    shared image cache directory.
-3. Submit pilots. Each argument is `slot:cores:mem_gb`: a slot number that names the job (`open-daytona-<slot>`) and,
-   with the relay of step 4, picks its tunnel port; then the job's cores and memory. `plan_pilots.sh` suggests shapes from what
+3. Submit pilots. Each argument is `slot:cores:mem_gb[:partition[:time]]`: a slot number that names the job
+   (`$SBX_JOB_NAME-<slot>`, default `open-daytona-<slot>`) and, with the relay of step 4, picks its tunnel port; then
+   the job's cores and memory, and optionally a partition and walltime in place of `SBX_PARTITION` and `SBX_TIME`. `plan_pilots.sh` suggests shapes from what
    the partition has free:
 
    ```bash
@@ -29,3 +30,7 @@
 Operations: `slurm/reload_daemon.sh <job>` loads new daemon code into a running pilot without losing its sandboxes;
 `slurm/stop_pilots.sh <job>...` packs each pilot's node-local logs and records and cancels it; `slurm/set_mem_limit.sh` changes the memory
 limit on running pilots; `POST /v1/prebuild` builds a task list's images on every node ahead of time.
+A registry entry with `"drain": true` added keeps its pilot's sandboxes served but sends it no new creates, and
+admission stops counting its cores. `slurm/autoscale.py` uses that to grow and shrink a pool with its load (a
+baseline, one pilot at a time up, drain then cancel down); its header lists the rules and settings, and
+[docs/trial.md](trial.md) ("Capacity and scaling") shows it in use.

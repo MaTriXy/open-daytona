@@ -72,8 +72,17 @@ class Admission:
         return sum(int(v["health"].get("n_cpus") or 0) for v in self.gw.live().values())
 
     def capacity(self):
+        """floor(cores of the nodes that take creates / cps), plus the sandboxes still running on drained nodes (their
+        registry entry says "drain": they keep their sandboxes but get no new ones, so their cores must not admit
+        creates that only the other nodes can take)."""
+        if not self.enabled:
+            return None
+        live = self.gw.live().values()
+        cores = sum(int(v["health"].get("n_cpus") or 0) for v in live if not v.get("drain"))
+        held = sum(max(0, int(v["health"].get("n_sandboxes") or 0) + int(v["health"].get("starting") or 0)
+                       - int(v["health"].get("n_stopped") or 0)) for v in live if v.get("drain"))
         # the epsilon keeps floor(4 / 0.8) at 5: in binary floating point 4 / 0.8 is 4.999...
-        return int(self.cores() / self.cps + 1e-9) if self.enabled else None
+        return int(cores / self.cps + 1e-9) + held
 
     def reconcile(self, used, round_started):
         """Called by the gateway after a full probe round; `used` = the nodes' running sandboxes."""

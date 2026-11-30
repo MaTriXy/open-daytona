@@ -28,10 +28,10 @@ why.
 | `sbxd/` | node daemon (`sbxd.py`), memory enforcer, image builder, network proxy, `install_runsc.sh` | [`docs/design.md`](docs/design.md) |
 | `gateway/` | gateway, CPU admission, Daytona SDK layers (`daytona_compat.py` for 0.x, `daytona_v2.py` for 2.x) | [`docs/api.md`](docs/api.md), [`docs/daytona-compat.md`](docs/daytona-compat.md) |
 | `client/`, `examples/` | standard-library client, asyncio adapter for RL harnesses | the module docstrings |
-| `slurm/` | pilot job, plan/start/stop/reload scripts, site config example, optional relay | [`slurm/open-daytona.env.example`](slurm/open-daytona.env.example), [`docs/relay.md`](docs/relay.md) |
+| `slurm/` | pilot job, plan/start/stop/reload scripts, autoscaler, site config example, optional relay | [`slurm/open-daytona.env.example`](slurm/open-daytona.env.example), [`docs/relay.md`](docs/relay.md) |
 | `replay/` | record and replay of agent episodes across sandbox backends | [`replay/README.md`](replay/README.md) |
 | `patches/`, `scripts/` | the gVisor patch the default runsc carries, and its build script | `sbxd/install_runsc.sh` header |
-| `tests/` | `smoke_local.sh` (one node), `daytona_sdk_test.py`, `admission_test.py` | each file's header |
+| `tests/` | `smoke_local.sh` (one node), `daytona_sdk_test.py`, `admission_test.py`, `autoscale_test.py`, `drain_test.py` | each file's header |
 | `docs/assets/` | the README's figures; `src/render_assets.py` draws them | |
 | `site/` | the project page (static HTML) | |
 | `skills/` | agent skills (section 4) | [`skills/README.md`](skills/README.md) |

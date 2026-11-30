@@ -4,7 +4,7 @@ can read the spec the daemon was sent), list/get/delete, exec and files. Command
 per-sandbox directory (the Daytona layer's /tmp/.open-daytona state path is redirected there), so use it only with
 commands the test itself sends.
 
-usage: python3 fake_sbxd.py --port P --token-file F --dir D [--cached-images 'python:3.12-slim,...']
+usage: python3 fake_sbxd.py --port P --token-file F --dir D [--cached-images 'python:3.12-slim,...'] [--key jfake]
        GET /fake/creates returns every create body received; POST /fake/cache {"image"|"dockerfile"} marks one cached.
        A Dockerfile containing FAKE-LEAKY-BUILD fails to build with an error naming a made-up site's domain and path.
 Python 3.9+, standard library only.
@@ -75,7 +75,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if parts == ["v1", "health"]:
             with LOCK:
                 n_sb = len(SBX)
-            return self.send(200, {"key": "jfake", "node": "fake", "n_cpus": 16, "arch": "amd64",
+            return self.send(200, {"key": A.key, "node": A.key, "n_cpus": 16, "arch": "amd64",
                                    "free_bytes": 64 << 30, "mem_alloc_bytes": 64 << 30, "n_sandboxes": n_sb,
                                    "starting": 0, "n_stopped": 0, "images": sorted(IMAGES), "max_sandboxes": 1000})
         if parts == ["v1", "sandboxes"]:
@@ -95,7 +95,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if "FAKE-LEAKY-BUILD" in (spec.get("dockerfile") or ""):
                 return self.send(422, {"error": "image build failed: RUN failed (rc=1): FAKE-LEAKY-BUILD :: search "
                                                 "corp.example.internal\nopen('/home/poolsite/job-1/code/sbxd.py')"})
-            sid = "jfake-" + uuid.uuid4().hex[:16]
+            sid = A.key + "-" + uuid.uuid4().hex[:16]
             d = os.path.join(A.dir, sid)
             os.makedirs(d)
             key = image_key(spec)
@@ -172,6 +172,7 @@ if __name__ == "__main__":
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--dir", required=True)
     ap.add_argument("--cached-images", default="")
+    ap.add_argument("--key", default="jfake", help="node key (sandbox id prefix); give each fake its own")
     A = ap.parse_args()
     A.token = open(A.token_file).read().strip()
     for ref in filter(None, A.cached_images.split(",")):

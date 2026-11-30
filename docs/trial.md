@@ -21,13 +21,14 @@ SDK client --HTTPS--> Cloudflare --tunnel--> cloudflared (gateway host) --> tria
                                                                               v
                                                   gateway.py 127.0.0.1:8791, the trial pool only
                                                                               |
-                                                  sbxd --net-mode egress on 2 pilots (16 cores each)
+                     sbxd --net-mode egress on 2 baseline pilots (16 cores each) + elastic pilots (32 cores each)
                                                                               |
                                                   egressproxy.py on each node --> allowlisted package hosts
 ```
 
 The gateway host is any machine that can reach the compute nodes (a login node, for example); the front, the
-gateway and cloudflared run there, and only cloudflared's outbound connection leaves it.
+gateway, the autoscaler (`slurm/autoscale.py`) and cloudflared run there, and only cloudflared's outbound connection
+leaves it.
 
 - The front accepts only the Daytona API calls the SDKs make, listed in docs/daytona-compat.md, and forwards them to
   the trial gateway with the pool token. The pool's own `/v1` API is not reachable through it.
@@ -45,8 +46,8 @@ the trial limit of 2 per sandbox` (2.x).
 
 | limit | default | why |
 |---|---|---|
-| cores per sandbox (`max_cpu`) | 2 | enough to install packages and run tests; 32 cores serve every trial user |
-| memory per sandbox (`max_memory_gb`) | 4 GiB | each pilot has 64 GB; a few large sandboxes must not starve the rest. The cap is a limit, not a reservation: 40 sandboxes at 4 GiB would exceed the 128 GB, and a daemon whose measured memory use nears its allocation refuses creates, which then wait in the admission queue |
+| cores per sandbox (`max_cpu`) | 2 | enough to install packages and run tests; a sandbox's `cpu` is a floor on the cores it may use, while admission counts every sandbox as 0.8 core whatever it asks |
+| memory per sandbox (`max_memory_gb`) | 4 GiB | each pilot has 64 GB; a few large sandboxes must not starve the rest. The cap is a limit, not a reservation: 35 sandboxes at 4 GiB would exceed a 32-core pilot's 64 GB, and a daemon whose measured memory use nears its allocation refuses creates, which then go to another node or wait in the admission queue. Trial sandboxes are mostly idle (tens of MB each) |
 | disk per sandbox (`max_disk_gb`) | 10 GiB | node-local scratch is shared with other users of the cluster |
 | lifetime (`max_ttl_min`) | 30 min | a trial sandbox is for trying the API, and the lifetime bounds what any one sandbox can do; the idle timeout is at most the lifetime |
 | sandboxes at once per user (`user_concurrent`) | 3 | lets a user try parallel sandboxes without taking the pool |
@@ -54,9 +55,9 @@ the trial limit of 2 per sandbox` (2.x).
 | command time per user per day (`user_exec_sec_per_day`) | 60 min | bounds CPU per account; a command still running when the budget runs out finishes, within the sandbox lifetime |
 | image pulls per user per day (`new_images_per_day`) | 5 | every node pulls from one Docker Hub anonymous quota, 100 pulls per hour per address, which the whole cluster shares |
 | image pulls per hour, all users (`pulls_per_hour`) | 30 | the same quota; leaves the rest for other users of the cluster |
-| sandboxes at once, all users (`global_concurrent`) | 40 | the gateway admits floor(cores / 0.8) running sandboxes (`--cores-per-sandbox`, the default at which timing-sensitive tests matched a hosted sandbox): 32 / 0.8 = 40 |
+| sandboxes at once, all users (`global_concurrent`) | 300 | the ceiling the autoscaler grows the pool to ("Capacity and scaling"). The gateway admits floor(cores / 0.8) running sandboxes (`--cores-per-sandbox`, the default at which timing-sensitive tests matched a hosted sandbox), so 300 need 240 usable cores; creates beyond what the pilots running now admit wait in the admission queue while a pilot is added, instead of getting the front's "pool is full" 429 |
 | wait in the admission queue (`queue_sec`, gateway `--queue-timeout`) | 300 s | a create that cannot start within 5 minutes fails, and the SDK reports a queue timeout, instead of holding a place for the gateway's default 50 minutes |
-| sandboxes per node (daemon `--max-sandboxes`) | 40 | the whole trial fits on one node if the other pilot is lost |
+| sandboxes per node (daemon `--max-sandboxes`) | 40 | above what admission gives any pilot (15 on a 16-core pilot, 35 on a 32-core one), so it only stops a runaway placement |
 | requests per second per user (`rate_per_sec`, `rate_burst`) | 10, burst 60 | SDK polling stays well under it; a runaway client does not |
 | request body (`max_body_bytes`) | 16 MiB | uploads go through the front and the gateway in memory |
 | Dockerfile size (`max_dockerfile_bytes`) | 64 KiB | a Dockerfile is code the pool builds; long ones are not needed to try it |
@@ -148,7 +149,8 @@ SBX_DAEMON_ARGS="--net-mode egress --clean-rootfs --registry-mirror-first --imag
 cd <TRIAL_HOME> && slurm/start_pilots.sh 0:16:64 1:16:64     # slot:cores:GB, 2 pilots x 16 cores, 64 GB each
 ```
 
-Each pilot registers in `<TRIAL_HOME>/registry/`, prebuilds the listed images, then takes creates.
+Each pilot registers in `<TRIAL_HOME>/registry/`, prebuilds the listed images, then takes creates. These two are the
+baseline; the autoscaler (step 5b) adds and ends the others, and resubmits a baseline pilot that ends.
 
 ### 3. Trial gateway
 
@@ -177,6 +179,21 @@ the gateway host, and the client id in the config.
 Copy `gateway/trial.example.json` to `~/.config/open-daytona-trial/trial.json`, fill in the client id and the
 `redact` patterns of your site, and start `gateway/open-daytona-trial.service.example` as a user service. Check it
 locally: `curl -s http://127.0.0.1:8800/healthz` answers `{"ok": true}`.
+
+### 5b. Autoscaler
+
+Add to `<TRIAL_HOME>/open-daytona.env`:
+
+```bash
+SBX_JOB_NAME=open-daytona-trial                # job names <name>-<slot>, told apart from other pools' pilots
+SBX_AS_GATEWAY=http://127.0.0.1:8791
+SBX_AS_PARTITIONS=<first choice>,<second>      # one partition per submit, in this order
+SBX_AS_SHAPE=32:64                             # cores:GB of an elastic pilot
+SBX_AS_YIELD_TO='<regex of other pools' job names>'
+```
+
+and run `slurm/autoscale.py` as a user service (`slurm/open-daytona-autoscale.service.example`). Try it first with
+`--once --dry-run`, which logs what it would do and does nothing.
 
 ### 6. Cloudflare tunnel
 
@@ -212,6 +229,30 @@ turns it on: every API call answers 503 ("the open-daytona trial is paused") and
 included, is deleted, again every 10 s while the file exists. `trial.py ... resume` turns it off. To take the trial
 off the internet entirely, stop the cloudflared service; to free the cluster, `slurm/stop_pilots.sh <job>...` from
 `<TRIAL_HOME>`.
+
+### Capacity and scaling
+
+`slurm/autoscale.py` (its header has every rule and setting) keeps the pool between the baseline and the ceiling:
+
+- Baseline: 2 pilots of 16 cores, 64 GB: 2 x 12 usable cores (each daemon keeps an eighth of its cores, at least 4,
+  for image builds), so 30 sandboxes, always up.
+- Up: when admitted plus queued sandboxes exceed 70% of the capacity of the pilots that take creates, one pilot of 32
+  cores, 64 GB (28 usable cores, 35 sandboxes) is submitted, to the first listed partition with a node that has room
+  for it now; the next one only after it is ready. 30 + 8 x 35 = 310 reaches the ceiling of 300.
+- Yield: no pilot is submitted to a partition where a job matching `SBX_AS_YIELD_TO` is waiting, and that partition's
+  nodes are excluded from a submit elsewhere. A pilot of the trial that waits in a queue is cancelled after 5 minutes
+  or as soon as such a job waits in its partition, so the trial never holds a place ahead of the work it yields to.
+- Down: when the load would fit in 50% of the capacity without the least-loaded elastic pilot for 30 minutes in a
+  row, that pilot is drained (its registry entry gets `"drain": true`: the gateway sends it no new creates and stops
+  counting its cores) and cancelled once its last sandbox is gone, which takes at most the 30-minute sandbox lifetime.
+  A pilot within 40 minutes of its walltime is drained the same way, and a baseline one is replaced at once.
+- A new pilot is ready a few seconds after Slurm starts it (prebuild of the five images: about 15 s); the rest is the
+  Slurm queue. A create waits in the admission queue meanwhile, up to `queue_sec`. A 0.x SDK create gives up after
+  its own `timeout`, 60 s by default, so the 30% headroom above the scale-up point is what absorbs a burst for SDK
+  users who keep the default.
+
+`<TRIAL_HOME>/logs/autoscale.jsonl` has one line per change: the load and each pilot's state, and every submit, drain,
+undrain and cancel with its reason.
 
 ### Logs
 

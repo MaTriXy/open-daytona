@@ -6,9 +6,10 @@ usage: python3 -I gateway.py [--bind 127.0.0.1] [--port 8790] [--token-file ~/.c
 Where the daemons are: --backends (SBX_GW_BACKENDS) lists fixed addresses, a port range standing for one address per
 port (e.g. 127.0.0.1:9100-9115 for the ends of reverse tunnels, docs/relay.md); --registry-dir (SBX_GW_REGISTRY)
 names a directory of <job>.json pilot entries ({"ip", "port", ...}, written by slurm/pilot.sh) on a filesystem the
-gateway can read, used when the gateway reaches the nodes directly. Both are re-read every cycle. Every 3 s the gateway
-reads /v1/health on each address; a node is live while its last answer is under 15 s old. Same API as a daemon (see
-docs/api.md):
+gateway can read, used when the gateway reaches the nodes directly. Both are re-read every cycle. An entry with
+"drain": true (slurm/autoscale.py sets it before it ends a pilot) keeps its node's sandboxes served but gives it no
+new creates. Every 3 s the gateway reads /v1/health on each address; a node is live while its last answer is under
+15 s old. Same API as a daemon (see docs/api.md):
   POST /v1/sandboxes          placed on the live node with the lowest load = max(share of its memory charged,
                               share of 4 x its cores requested), preferring one that already has the image built while
                               its load is under 0.8; a node's 503 (no capacity) moves the create to the next node;
@@ -134,7 +135,8 @@ class Gateway:
     def __init__(self, a):
         self.a = a
         self.token = open(os.path.expanduser(a.token_file)).read().strip()
-        self.nodes = {}  # key -> {"addr", "health", "at"}
+        self.nodes = {}  # key -> {"addr", "health", "at", "drain"}
+        self.drained = set()  # addresses whose registry entry says "drain": no new creates
         self.lock = threading.Lock()
         self.sticky = collections.OrderedDict()  # request_id -> node key
         self.pool = Pool()
@@ -162,13 +164,17 @@ class Gateway:
     def addresses(self):
         """Every daemon address to probe this cycle: --backends plus the registry's pilot entries."""
         addrs = list(parse_backends(self.a.backends))
+        drained = set()
         if self.a.registry_dir:
             for p in glob.glob(os.path.join(self.a.registry_dir, "*.json")):
                 try:
                     e = json.load(open(p))
                     addrs.append((str(e["ip"]), int(e["port"])))
+                    if e.get("drain"):
+                        drained.add(addrs[-1])
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
+        self.drained = drained
         return list(dict.fromkeys(addrs))
 
     def discover(self):
@@ -195,7 +201,10 @@ class Gateway:
                             LOG("node_up", key=k, addr="%s:%d" % addr, node=h["node"])
                         elif self.nodes[k].get("slow"):
                             LOG("node_recovered", key=k, silent_secs=round(time.time() - self.nodes[k]["at"], 1))
-                        self.nodes[k] = {"addr": addr, "health": h, "at": time.time()}
+                        drain = addr in self.drained
+                        if k in self.nodes and bool(self.nodes[k].get("drain")) != drain:
+                            LOG("node_drain" if drain else "node_undrain", key=k)
+                        self.nodes[k] = {"addr": addr, "health": h, "at": time.time(), "drain": drain}
                     elif state == "refused":
                         refused_since.setdefault(addr, time.time())
                     else:
@@ -305,9 +314,10 @@ class Gateway:
                 full = h["n_sandboxes"] + h.get("starting", 0) >= h.get("max_sandboxes", 10 ** 9) \
                     or h["free_bytes"] < 0 or bool(h.get("warming")) or bool(h.get("draining"))
                 return (not full, cached and load < 0.8, -load)
-            order = [k for k, _ in sorted(live.items(), key=score, reverse=True)]
+            # a drained node is never tried: its daemon would accept the create
+            order = [k for k, _ in sorted(live.items(), key=score, reverse=True) if not live[k].get("drain")]
         if not order:
-            return 503, "application/json", json.dumps({"error": "no live sandbox nodes"}).encode()
+            return 503, "application/json", json.dumps({"error": "no live sandbox node takes creates"}).encode()
         last = None
         for k in order:
             if rid:
@@ -401,7 +411,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     for f in ("n_sandboxes", "charged_bytes", "free_bytes", "mem_alloc_bytes", "n_cpus"):
                         tot[f] += v["health"].get(f) or 0
                 return self._send(200, {"nodes": {k: dict(v["health"], addr="%s:%d" % v["addr"],
-                                                          age=round(time.time() - v["at"], 1))
+                                                          age=round(time.time() - v["at"], 1), drain=v.get("drain", False))
                                                   for k, v in live.items()},
                                         "totals": dict(tot), "counters": dict(GW.counters),
                                         "admission": GW.adm.stats() if GW.adm.enabled else None})
