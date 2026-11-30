@@ -1,5 +1,7 @@
-"""Render the README's figures into docs/assets/: logo, results chart and architecture diagram (light and dark),
-the terminal demo (animated SVG from demo.cast, a real asciinema recording) and the 1280x640 social-preview card.
+"""Render the README's figures into docs/assets/: the project page's favicon, results chart and architecture diagram
+(light and dark), the terminal demo (animated SVG from demo.cast, a real asciinema recording) and the 1280x640
+social-preview card. The lockup (lockup-light.svg, lockup-dark.svg: the sandbox-tray icon beside the wordmark in IBM
+Plex Mono SemiBold, converted to outlines) is not drawn here; it is checked in as is, and the social card embeds it.
 
 usage: uv run --with resvg-py python docs/assets/src/render_assets.py
        (with plain python3 it writes every SVG and skips social-preview.png, the one raster, which needs resvg-py)
@@ -11,6 +13,7 @@ timed from the same client machine:
 """
 import json
 import os
+import re
 from xml.sax.saxutils import escape
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -35,34 +38,19 @@ def t(x, y, s, size=14, fill="#000", weight=400, anchor="start", family=SANS, ex
             '</text>' % (x, y, family, size, weight, fill, anchor, extra, escape(s)))
 
 
-# ---------------------------------------------------------------- logo: a pool of sandboxes, one of them in use
-def logo_mark(x, y, s, cells=True):
-    r = s * 0.22
-    out = ['<defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">'
-           '<stop offset="0" stop-color="#3b8beb"/><stop offset="1" stop-color="#1c5cab"/></linearGradient></defs>',
-           '<rect x="%g" y="%g" width="%g" height="%g" rx="%g" fill="url(#lg)"/>' % (x, y, s, s, r)]
-    if cells:
-        pad, gap = s * 0.2, s * 0.07
-        c = (s - 2 * pad - 2 * gap) / 3
-        for i in range(3):
-            for j in range(3):
-                cx, cy = x + pad + j * (c + gap), y + pad + i * (c + gap)
-                if (i, j) == (1, 1):   # the sandbox in use: solid, with a prompt mark
-                    out.append('<rect x="%g" y="%g" width="%g" height="%g" rx="%g" fill="#ffffff"/>'
-                               % (cx, cy, c, c, c * 0.22))
-                    k = c * 0.22
-                    out.append('<path d="M%g %g l%g %g l%g %g" fill="none" stroke="#1c5cab" stroke-width="%g" '
-                               'stroke-linecap="round" stroke-linejoin="round"/>'
-                               % (cx + c * 0.3, cy + c * 0.32, k, k * 0.82, -k, k * 0.82, c * 0.11))
-                else:
-                    out.append('<rect x="%g" y="%g" width="%g" height="%g" rx="%g" fill="#ffffff" '
-                               'fill-opacity="%g"/>' % (cx, cy, c, c, c * 0.22, 0.32 if (i + j) % 2 else 0.5))
-    return "".join(out)
-
-
-def render_logo():
-    write("logo.svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">'
-          '<title>open-daytona</title>' + logo_mark(0, 0, 128) + "</svg>\n")
+# ---------------------------------------------------------------- favicon: the lockup's sandbox tray, simplified
+def render_favicon():
+    """The lockup's icon is an open tray of teal sand with a > prompt in it. At 16 and 32 px the prompt smears into
+    the sand, so the favicon leaves it out and draws the tray with a thicker wall and a larger mound. The colours
+    follow the browser's light or dark scheme."""
+    write("favicon.svg",
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 4 128 128" width="128" height="128">'
+          '<title>open-daytona</title>'
+          '<style>.t{stroke:#1F2328}.s{fill:#0F766E}'
+          '@media (prefers-color-scheme: dark){.t{stroke:#F0F6FC}.s{fill:#2DD4BF}}</style>'
+          '<path class="t" d="M11 30 V88 a18 18 0 0 0 18 18 H99 a18 18 0 0 0 18 -18 V30" fill="none" stroke-width="16" '
+          'stroke-linecap="round" stroke-linejoin="round"/>'
+          '<path class="s" d="M25 58 Q64 38 103 58 V84 a8 8 0 0 1 -8 8 H33 a8 8 0 0 1 -8 -8 Z"/></svg>\n')
 
 
 # ---------------------------------------------------------------- results chart: two panels, each its own scale
@@ -256,29 +244,34 @@ def render_demo():
 # ---------------------------------------------------------------- social preview, 1280 x 640
 def render_social():
     W, H = 1280, 640
+    with open(os.path.join(OUT, "lockup-light.svg")) as f:
+        lockup = f.read()
+    lw = float(re.search(r'viewBox="0 0 ([\d.]+) ', lockup).group(1))
+    inner = re.sub(r"^<svg[^>]*>|</svg>\s*$", "", lockup.strip())
+    inner = re.sub(r"<title>.*?</title>", "", inner)
+    k = 820 / lw
     o = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d">' % (W, H, W, H),
-         '<rect width="%d" height="%d" fill="#0d1117"/>' % (W, H),
-         '<g transform="translate(96 120)">' + logo_mark(0, 0, 150) + "</g>",
-         t(288, 190, "open-daytona", 84, "#e6edf3", 700),
-         t(292, 248, "Agent sandboxes on the Slurm cluster you already have", 32, "#9198a1", 400),
-         t(96, 372, "rootless gVisor  ·  no Docker  ·  no root  ·  unmodified Daytona SDK", 30, "#e6edf3", 500)]
+         '<rect width="%d" height="%d" fill="#ffffff"/>' % (W, H),
+         '<g transform="translate(%g 78) scale(%.4f)">%s</g>' % ((W - 820) / 2, k, inner),
+         t(W / 2, 296, "High-fidelity agent sandboxes on any hardware you already have", 34, "#59636e", 400, "middle",
+           family="'IBM Plex Sans', " + SANS)]
     stats = [("0.070 s", "median command round trip", "Daytona: 0.156 s"),
              ("1,536", "recorded RL episodes replayed", "0 lost to an infrastructure error"),
              ("21/21 · 20/20", "SDK checks pass", "daytona 0.234.0 · 2.3.0")]
     for i, (big, l1, l2) in enumerate(stats):
         x = 96 + i * 372
-        o.append('<rect x="%d" y="420" width="348" height="132" rx="14" fill="#151b23" stroke="#30363d"/>' % x)
-        o.append(t(x + 24, 474, big, 38, "#3987e5", 700))
-        o.append(t(x + 24, 506, l1, 20, "#e6edf3", 400))
-        o.append(t(x + 24, 532, l2, 18, "#9198a1", 400))
-    o.append(t(96, 600, "github.com/andylizf/open-daytona", 20, "#9198a1", 400))
-    o.append(t(1184, 600, "Not affiliated with Daytona Platforms, Inc.", 18, "#6e7681", 400, "end"))
+        o.append('<rect x="%d" y="356" width="348" height="132" rx="14" fill="#f6f8fa" stroke="#d1d9e0"/>' % x)
+        o.append(t(x + 24, 410, big, 38, "#0f766e", 700))
+        o.append(t(x + 24, 442, l1, 20, "#1f2328", 400))
+        o.append(t(x + 24, 468, l2, 18, "#59636e", 400))
+    o.append(t(96, 580, "github.com/andylizf/open-daytona", 20, "#59636e", 400))
+    o.append(t(1184, 580, "Not affiliated with Daytona Platforms, Inc.", 18, "#818b98", 400, "end"))
     o.append("</svg>\n")
     write("social-preview.svg", "".join(o))
 
 
 if __name__ == "__main__":
-    render_logo()
+    render_favicon()
     for m in THEMES:
         render_results(m)
         render_results(m, narrow=True)

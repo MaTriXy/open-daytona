@@ -1,8 +1,11 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" width="112" alt="open-daytona logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-dark.svg">
+    <img src="docs/assets/lockup-light.svg" width="480" alt="open-daytona">
+  </picture>
 </p>
 
-<h1 align="center">open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have</h1>
+<p align="center">High-fidelity agent sandboxes on any hardware you&nbsp;already&nbsp;have</p>
 
 <p align="center">
   <a href="https://github.com/andylizf">Zhifei Li</a> · Princeton University

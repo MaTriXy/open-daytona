@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>open-daytona: Agent Sandboxes on Slurm</title>
+<title>open-daytona: High-fidelity agent sandboxes on any hardware you already have</title>
 <meta name="description" content="Self-hosted sandboxes for agent RL on Slurm clusters: rootless gVisor, no Docker, no root, and the unmodified Daytona Python SDK as the client.">
 <link rel="canonical" href="https://zhifei.li/open-daytona/">
-<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <meta name="color-scheme" content="light dark">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="open-daytona">
-<meta property="og:title" content="open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have">
+<meta property="og:title" content="open-daytona: High-fidelity agent sandboxes on any hardware you already have">
 <meta property="og:description" content="Rootless gVisor sandboxes inside ordinary Slurm jobs, driven by the unmodified Daytona SDK. Over the same 1,536 recorded RL episodes, median command round trip 0.070 s against 0.156 s on Daytona's hosted service, timed from the same client machine.">
 <meta property="og:url" content="https://zhifei.li/open-daytona/">
 <meta property="og:image" content="https://zhifei.li/open-daytona/assets/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="open-daytona: agent sandboxes on the Slurm cluster you already have. Rootless gVisor, no Docker, no root, unmodified Daytona SDK.">
+<meta property="og:image:alt" content="open-daytona: high-fidelity agent sandboxes on any hardware you already have. Median command round trip 0.070 s against 0.156 s on Daytona; 1,536 recorded RL episodes replayed with none lost to an infrastructure error; 21/21 and 20/20 SDK checks pass.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have">
+<meta name="twitter:title" content="open-daytona: High-fidelity agent sandboxes on any hardware you already have">
 <meta name="twitter:description" content="Rootless gVisor sandboxes inside ordinary Slurm jobs, driven by the unmodified Daytona SDK.">
 <meta name="twitter:image" content="https://zhifei.li/open-daytona/assets/social-preview.png">
 <style>
@@ -50,7 +50,7 @@ code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 5px; }
 pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px; padding: 16px; overflow-x: auto; line-height: 1.5; }
 pre code { background: none; padding: 0; font-size: 0.82rem; }
 header { text-align: center; }
-header .logo { width: 96px; margin: 0 auto 12px; }
+header h1 img { width: 480px; margin: 0 auto; }
 h1 { font-size: clamp(1.9rem, 5vw, 2.8rem); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.01em; }
 h2 { font-size: 1.5rem; margin: 56px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .pitch { font-size: 1.2rem; color: var(--text2); margin: 0 auto 10px; max-width: 46em; }
@@ -81,10 +81,11 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--border
 <body>
 <main>
 <header>
-  <img class="logo" src="assets/logo.svg" alt="open-daytona logo" width="96" height="96">
-  <h1>open-daytona</h1>
-  <p class="pitch">Agent sandboxes on the Slurm cluster you already have: rootless gVisor, no Docker, no root, and the
-    unmodified Daytona Python SDK as the client.</p>
+  <h1><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/lockup-dark.svg">
+    <img src="assets/lockup-light.svg" width="524" height="84" alt="open-daytona">
+  </picture></h1>
+  <p class="pitch">High-fidelity agent sandboxes on any hardware you&nbsp;already&nbsp;have</p>
   <p class="author"><a href="https://github.com/andylizf">Zhifei Li</a> · Princeton University</p>
   <nav class="links">
     <a class="primary" href="https://github.com/andylizf/open-daytona">GitHub</a>
