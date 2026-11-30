@@ -1,0 +1,157 @@
+diff --git a/pkg/sentry/fsimpl/devpts/line_discipline.go b/pkg/sentry/fsimpl/devpts/line_discipline.go
+index 20886a7d2..7a09a2b7a 100644
+--- a/pkg/sentry/fsimpl/devpts/line_discipline.go
++++ b/pkg/sentry/fsimpl/devpts/line_discipline.go
+@@ -578,7 +578,8 @@ type inputQueueTransformer struct{}
+ // +checklocksexclude:l.outQueue.mu
+ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte) (int, bool) {
+ 	// If there's a line waiting to be read in canonical mode, don't write
+-	// anything else to the read buffer.
++	// anything else to the read buffer. Signal characters held back by this
++	// are handled by queue.pushWaitBufLocked.
+ 	if l.termios.LEnabled(linux.ICANON) && q.readable {
+ 		return 0, false
+ 	}
+@@ -610,7 +611,7 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
+ 			}
+ 		case l.termios.ControlCharacters[linux.VINTR]: // ctrl-c
+ 			if l.termios.LEnabled(linux.ISIG) {
+-				l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGINT))
++				l.receiveSignalChar(q, linux.SIGINT)
+ 				// In Linux, signal characters are consumed and not passed to
+ 				// the reading process. See n_tty.c:n_tty_receive_signal_char().
+ 				buf = buf[size:]
+@@ -619,14 +620,14 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
+ 			}
+ 		case l.termios.ControlCharacters[linux.VSUSP]: // ctrl-z
+ 			if l.termios.LEnabled(linux.ISIG) {
+-				l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGTSTP))
++				l.receiveSignalChar(q, linux.SIGTSTP)
+ 				buf = buf[size:]
+ 				ret += size
+ 				continue
+ 			}
+ 		case l.termios.ControlCharacters[linux.VQUIT]: // ctrl-\
+ 			if l.termios.LEnabled(linux.ISIG) {
+-				l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGQUIT))
++				l.receiveSignalChar(q, linux.SIGQUIT)
+ 				buf = buf[size:]
+ 				ret += size
+ 				continue
+@@ -765,6 +766,84 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
+ 	return ret, notifyEcho
+ }
+ 
++// isSignalChar returns whether c generates a signal under the current termios.
++//
++// +checklocksread:l.termiosMu
++func (l *lineDiscipline) isSignalChar(c byte) bool {
++	if !l.termios.LEnabled(linux.ISIG) || c == 0 {
++		return false
++	}
++	cc := l.termios.ControlCharacters
++	return c == cc[linux.VINTR] || c == cc[linux.VQUIT] || c == cc[linux.VSUSP]
++}
++
++// receiveSignalChar signals the foreground process group and, unless NOFLSH
++// is set, discards the input that has not been read yet, as
++// n_tty.c:isig() does.
++//
++// +checklocksread:l.termiosMu
++// +checklocks:q.mu
++func (l *lineDiscipline) receiveSignalChar(q *queue, sig linux.Signal) {
++	l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(sig))
++	if !l.termios.LEnabled(linux.NOFLSH) {
++		q.readBuf = nil
++		q.readable = false
++	}
++}
++
++// signalWaitBufLocked handles signal characters in input the transformer is
++// holding back because an unread line is pending in canonical mode. Linux
++// would have received that input already, so it acts on them now: it signals
++// and, unless NOFLSH is set, discards everything received before the signal
++// character. It returns whether the read buffer was flushed, in which case
++// the caller should push the rest of the wait buffer again.
++//
++// +checklocksread:l.termiosMu
++// +checklocks:q.mu
++func (l *lineDiscipline) signalWaitBufLocked(q *queue) bool {
++	if !l.termios.LEnabled(linux.ICANON) || !q.readable {
++		return false
++	}
++	for i := 0; i < len(q.waitBuf); i++ {
++		for k := 0; k < len(q.waitBuf[i]); k++ {
++			c := q.waitBuf[i][k]
++			if !l.isSignalChar(c) {
++				continue
++			}
++			var sig linux.Signal
++			switch c {
++			case l.termios.ControlCharacters[linux.VINTR]:
++				sig = linux.SIGINT
++			case l.termios.ControlCharacters[linux.VQUIT]:
++				sig = linux.SIGQUIT
++			default:
++				sig = linux.SIGTSTP
++			}
++			l.receiveSignalChar(q, sig)
++			if !l.termios.LEnabled(linux.NOFLSH) {
++				// Drop everything up to and including c.
++				var dropped uint64
++				for j := 0; j < i; j++ {
++					dropped += uint64(len(q.waitBuf[j]))
++				}
++				dropped += uint64(k + 1)
++				q.waitBuf[i] = q.waitBuf[i][k+1:]
++				q.waitBuf = q.waitBuf[i:]
++				q.waitBufLen -= dropped
++				return true
++			}
++			// NOFLSH: consume only c.
++			rest := make([]byte, 0, len(q.waitBuf[i])-1)
++			rest = append(rest, q.waitBuf[i][:k]...)
++			rest = append(rest, q.waitBuf[i][k+1:]...)
++			q.waitBuf[i] = rest
++			q.waitBufLen--
++			k--
++		}
++	}
++	return false
++}
++
+ // shouldDiscard returns whether c should be discarded. In canonical mode, if
+ // too many bytes are enqueued, we keep reading input and discarding it until
+ // we find a terminating character. Signal/echo processing still occurs.
+diff --git a/pkg/sentry/fsimpl/devpts/queue.go b/pkg/sentry/fsimpl/devpts/queue.go
+index 4cc0e400f..a1d075c78 100644
+--- a/pkg/sentry/fsimpl/devpts/queue.go
++++ b/pkg/sentry/fsimpl/devpts/queue.go
+@@ -256,10 +256,25 @@ func (q *queue) writeBytes(b []byte, l *lineDiscipline) bool {
+ // +checklocksread:l.termiosMu
+ // +checklocks:q.mu
+ func (q *queue) pushWaitBufLocked(l *lineDiscipline) (int, bool) {
+-	if q.waitBufLen == 0 {
+-		return 0, false
++	var total int
++	var notifyEcho bool
++	for q.waitBufLen > 0 {
++		n, echo := q.pushWaitBufOnceLocked(l)
++		total += n
++		notifyEcho = notifyEcho || echo
++		// Input stuck behind an unread canonical line may still hold
++		// signal characters, which Linux acts on as they arrive. If one
++		// flushed the read buffer, push again.
++		if q != &l.inQueue || !l.signalWaitBufLocked(q) {
++			break
++		}
+ 	}
++	return total, notifyEcho
++}
+ 
++// +checklocksread:l.termiosMu
++// +checklocks:q.mu
++func (q *queue) pushWaitBufOnceLocked(l *lineDiscipline) (int, bool) {
+ 	// Move data from the wait to the read buffer.
+ 	var total int
+ 	var i int

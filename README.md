@@ -65,7 +65,7 @@ the whole pool through the gateway. How each piece works and why: [docs/design.m
 
 ```bash
 git clone https://github.com/andylizf/open-daytona.git && cd open-daytona
-bash sbxd/install_runsc.sh          # gVisor runsc from upstream releases + a static busybox, into ./bin
+bash sbxd/install_runsc.sh          # gVisor runsc (patched on x86_64, see Known gaps) + a static busybox, into ./bin
 mkdir -p ~/.config/open-daytona
 (umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > ~/.config/open-daytona/token)
 
@@ -180,11 +180,13 @@ as slots free:
   under gVisor than under Linux, so such a task can be killed here while it fits elsewhere.
 - Dockerfile coverage: one FROM stage; no `ADD <url>`, archive auto-extraction, zstd layers or `COPY --chmod`.
 - Cold builds take tens of seconds to minutes per image; the shared cache and prebuild pay that once per pool.
-- C-c can be lost in a terminal: under gVisor runsc, once a line typed with Enter sits unread on a tty (keys sent to a
-  tmux pane while a command runs), C-c raises no SIGINT. The fix is proposed upstream in
-  [google/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062); until it lands, a runsc built with that patch
-  resolves it, or, from an exec, `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground
-  process group.
+- C-c behind an unread terminal line: upstream gVisor raises no SIGINT for C-c once a line typed with Enter sits
+  unread on a tty (keys sent to a tmux pane while a command runs). The fix is proposed as
+  [gvisor/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062). Until gVisor merges it, `install_runsc.sh`
+  installs a runsc built with it on x86_64
+  ([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261116.0-devpts-isig1); rebuild with
+  `scripts/build_runsc_patched.sh`). With `--upstream`, and always on aarch64, the gap remains; from an exec,
+  `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground process group works around it.
 - One gateway, over plain HTTP: keep it, and the nodes' daemon ports, on a network you trust.
 - Daytona SDK: the autostop, TTL and lifecycle-policy setters are accepted but not applied; behind a proxy or
   tunnel the gateway needs `--public-url` for the SDK's toolbox URLs; calls not listed in [docs/daytona-compat.md](docs/daytona-compat.md) are unsupported. Images with local files are
@@ -223,10 +225,13 @@ async `exec` and `write_file` plugs in through `--backend module:Factory`.
 | `slurm/` | pilot job, submit/stop/reload scripts, site config example, optional relay |
 | `replay/` | record–replay parity tools |
 | `examples/` | asyncio RL harness adapter |
+| `patches/`, `scripts/` | the gVisor patch the default runsc carries, and the script that builds that runsc |
 | `tests/` | single-node smoke test, Daytona SDK test |
 | `docs/` | API, design, relay, Daytona compatibility |
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). gVisor, also Apache-2.0, is not included: `sbxd/install_runsc.sh` fetches `runsc`
-from gVisor's upstream release bucket and checks its published SHA-512.
+Apache-2.0 ([LICENSE](LICENSE)). gVisor, also Apache-2.0, is not in the source tree. `sbxd/install_runsc.sh` fetches
+`runsc` from this repository's release, built from gVisor's source plus `patches/devpts-isig-pending-line.patch`, and
+checks it against a SHA-256 pinned in the script. With `--upstream` it fetches gVisor's own release and checks its
+published SHA-512.

@@ -1,16 +1,37 @@
 #!/bin/bash
-# Fetch gVisor (runsc and its helpers in gvisor-bin/) from the upstream gVisor release bucket and a static busybox
-# for the image builder, into <dest>/bin (default: the repository root). Checks the release's sha512 file and
-# busybox's sha256. x86_64 gets busybox.net's static build (pinned); on other architectures give BUSYBOX_URL and
+# Install gVisor (runsc and its helpers in gvisor-bin/) and a static busybox for the image builder into <dest>/bin
+# (default: the repository root).
+#
+# By default on x86_64, runsc comes from this repository's GitHub release: gVisor release-20261116.0 plus the devpts
+# fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal can
+# raise no SIGINT; README, Known gaps). scripts/build_runsc_patched.sh rebuilds it byte for byte; the tarball's sha256
+# is pinned below and every file in it is checked against the FILES.sha256 it carries. --upstream (or
+# SBX_RUNSC_UPSTREAM=1) installs gVisor's own release from its bucket instead, checked against its sha512 file. There
+# is no patched aarch64 build (see scripts/build_runsc_patched.sh), so aarch64 always gets upstream.
+#
+# busybox: x86_64 gets busybox.net's static build (pinned sha256); on other architectures give BUSYBOX_URL and
 # BUSYBOX_SHA256, or BUSYBOX_PATH (a static busybox already on disk, e.g. from a busybox-static package).
-# usage: install_runsc.sh [dest dir]
-#   env: GVISOR_RELEASE (default 20261116.0), BUSYBOX_URL + BUSYBOX_SHA256, BUSYBOX_PATH
+#
+# usage: install_runsc.sh [--upstream] [dest dir]
+#   env: SBX_RUNSC_UPSTREAM=1, GVISOR_RELEASE (upstream only, default 20261116.0), BUSYBOX_URL + BUSYBOX_SHA256,
+#        BUSYBOX_PATH
 set -euo pipefail
+UPSTREAM=${SBX_RUNSC_UPSTREAM:-}
+if [ "${1:-}" = --upstream ]; then UPSTREAM=1; shift; fi
 DEST=${1:-$(cd "$(dirname "$0")/.." && pwd)}/bin
-REL=${GVISOR_RELEASE:-20261116.0}
 ARCH=$(uname -m)
-case "$ARCH" in x86_64|aarch64) ;; *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1;; esac
-URL=https://storage.googleapis.com/gvisor/releases/release/$REL/$ARCH
+case "$ARCH" in
+  x86_64) ;;
+  aarch64)
+    if [ -z "$UPSTREAM" ]; then
+      echo "no patched runsc for aarch64: installing upstream gVisor (the C-c gap in the README applies)" >&2
+      UPSTREAM=1
+    fi ;;
+  *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1 ;;
+esac
+LABEL=release-20261116.0-devpts-isig1
+PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261116.0-devpts-isig1/runsc-$LABEL-amd64.tar.gz
+PATCHED_SHA256=bbcc2c417b1657e0528b2b59ff11c3e2d7dd144e2fe04c2283bf8a5361cfee45
 if [ "$ARCH" = x86_64 ]; then
   BUSYBOX_URL=${BUSYBOX_URL:-https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox}
   BUSYBOX_SHA256=${BUSYBOX_SHA256:-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}
@@ -21,10 +42,19 @@ mkdir -p "$DEST/tools"
 tmp=$(mktemp -d "$DEST/.install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-curl -fsSL -o gvisor.tar.bz2 "$URL/gvisor.tar.bz2"
-curl -fsSL -o gvisor.tar.bz2.sha512 "$URL/gvisor.tar.bz2.sha512"
-sha512sum -c gvisor.tar.bz2.sha512
-tar xjf gvisor.tar.bz2
+if [ -n "$UPSTREAM" ]; then
+  REL=${GVISOR_RELEASE:-20261116.0}
+  URL=https://storage.googleapis.com/gvisor/releases/release/$REL/$ARCH
+  curl -fsSL -o gvisor.tar.bz2 "$URL/gvisor.tar.bz2"
+  curl -fsSL -o gvisor.tar.bz2.sha512 "$URL/gvisor.tar.bz2.sha512"
+  sha512sum -c gvisor.tar.bz2.sha512
+  tar xjf gvisor.tar.bz2
+else
+  curl -fsSL -o runsc.tar.gz "$PATCHED_URL"
+  echo "$PATCHED_SHA256  runsc.tar.gz" | sha256sum -c -
+  tar xzf runsc.tar.gz
+  sha256sum -c --quiet FILES.sha256
+fi
 rm -rf "$DEST/gvisor-bin"
 mv runsc "$DEST/runsc"
 mv gvisor-bin "$DEST/gvisor-bin"

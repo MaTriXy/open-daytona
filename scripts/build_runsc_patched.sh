@@ -1,0 +1,96 @@
+#!/bin/bash
+# Build the runsc that sbxd/install_runsc.sh installs by default: gVisor release-20261116.0 (its first commit on the
+# `go` branch, a plain Go module with generated files checked in, built with `go build`, no Bazel) plus
+# patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062.
+#
+# Output: dist/runsc-<label>-<arch>.tar.gz holding runsc and gvisor-bin/ in the layout of gVisor's own release tarball:
+# runsc and its Go sidecars (gvisor_sentry, which carries the fix, runsc-netgofer, runsc-metric-server,
+# checkpointgofer) built here, and the C sidecars taken unchanged from the upstream release tarball for that arch
+# (checked against its published sha512). Two builds from the same inputs give the same binaries.
+#
+# linux/amd64 only. The go branch ships the systrap stub's seccomp program precompiled for amd64
+# (pkg/sentry/platform/systrap/stubfilter_precompiled.go), and an arm64 build from it panics at sandbox start ("cannot
+# render precompiled seccomp program systrap_sysmsg_thread: called with inconsistent vars"); an arm64 build needs that
+# file regenerated, which this script does not do.
+#
+# usage: scripts/build_runsc_patched.sh [amd64]
+#   needs: git, Go 1.21+ (it fetches go1.27.3 itself), curl, sha256sum/sha512sum, network access
+#   work dir: ./tmp/runsc-build (the gVisor checkout, about 300 MB; reused across runs)
+set -euo pipefail
+arch=${1:-amd64}
+case "$arch" in amd64) upstream_arch=x86_64 ;; *) echo "only amd64 is supported (see the header)" >&2; exit 2 ;; esac
+root=$(cd "$(dirname "$0")/.." && pwd)
+commit=aab1e89c78fd72456df0b34dd5f38f4d21cea0b7   # go branch: "Merge release-20261116.0-3-g1f33fe300 (automated)"
+release=20261116.0                                  # the upstream release whose C sidecars ship alongside
+# Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
+# gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
+label=release-20261116.0-devpts-isig1
+patch=$root/patches/devpts-isig-pending-line.patch
+patch_sha256=d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
+work=$root/tmp/runsc-build
+src=$work/gvisor
+stage=$work/stage-$arch
+dist=$root/dist
+
+echo "$patch_sha256  $patch" | sha256sum -c -
+mkdir -p "$work" "$dist"
+if [ ! -d "$src/.git" ]; then
+  git init -q "$src"
+  git -C "$src" remote add origin https://github.com/google/gvisor.git
+fi
+git -C "$src" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$src" fetch -q --depth 1 origin "$commit"
+git -C "$src" checkout -q --detach "$commit"
+git -C "$src" reset -q --hard "$commit"
+git -C "$src" clean -q -fdx
+git -C "$src" apply "$patch"
+
+rm -rf "$stage"; mkdir -p "$stage/gvisor-bin"
+# the C sidecars, from the upstream release tarball for this arch
+up=$work/gvisor-$release-$upstream_arch.tar.bz2
+url=https://storage.googleapis.com/gvisor/releases/release/$release/$upstream_arch
+if [ ! -f "$up" ]; then
+  curl -fsSL -o "$up.tmp" "$url/gvisor.tar.bz2"
+  mv "$up.tmp" "$up"
+fi
+want=$(curl -fsSL "$url/gvisor.tar.bz2.sha512" | cut -d' ' -f1)
+echo "$want  $up" | sha512sum -c -
+tar -xjf "$up" -C "$stage" gvisor-bin
+rm -f "$stage"/gvisor-bin/{gvisor_sentry,runsc-netgofer,runsc-metric-server,checkpointgofer}
+
+export GOTOOLCHAIN=go1.27.3 GOOS=linux GOARCH=$arch CGO_ENABLED=0 GOFLAGS=-buildvcs=false
+ld="-s -w -X gvisor.dev/gvisor/runsc/version.version=$label"
+(
+  cd "$src"
+  go build -trimpath -ldflags "$ld" -o "$stage/runsc" ./runsc
+  go build -trimpath -ldflags "$ld" -o "$stage/gvisor-bin/gvisor_sentry" ./runsc/cmd/sentry
+  go build -trimpath -ldflags "$ld" -o "$stage/gvisor-bin/runsc-netgofer" ./runsc/cmd/netgofer
+  go build -trimpath -ldflags "$ld" -o "$stage/gvisor-bin/runsc-metric-server" ./runsc/cmd/metricserver
+  go build -trimpath -ldflags "$ld" -o "$stage/gvisor-bin/checkpointgofer" ./runsc/checkpointgofer
+)
+chmod 755 "$stage/runsc" "$stage"/gvisor-bin/*
+(cd "$stage" && sha256sum runsc gvisor-bin/* > FILES.sha256)
+out=$dist/runsc-$label-$arch.tar.gz
+# a reproducible tarball: sorted entries, owner root, fixed mtimes, no extended attributes (macOS tar would add
+# com.apple.* headers and the builder's user name)
+python3 - "$stage" "$out" <<'PY'
+import gzip, os, sys, tarfile
+stage, out = sys.argv[1], sys.argv[2]
+names = ["runsc", "gvisor-bin"] + ["gvisor-bin/" + f for f in sorted(os.listdir(os.path.join(stage, "gvisor-bin")))]
+names.append("FILES.sha256")
+with open(out, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as gz, \
+        tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    for name in names:
+        ti = tf.gettarinfo(os.path.join(stage, name), arcname=name)
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        ti.mtime = 1794787200  # 2026-11-16 00:00 UTC, the upstream release date
+        ti.pax_headers = {}
+        if ti.isreg():
+            with open(os.path.join(stage, name), "rb") as f:
+                tf.addfile(ti, f)
+        else:
+            tf.addfile(ti)
+PY
+echo "built $out"
+cat "$stage/FILES.sha256"
+sha256sum "$out"
