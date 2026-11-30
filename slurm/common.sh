@@ -24,3 +24,5 @@ SBX_REGISTRY=$SBX_HOME/registry
 export SBX_HOME SBX_CONFIG SBX_TOKEN_FILE SBX_SCRATCH SBX_MIN_SCRATCH_GB SBX_SHARED_CACHE SBX_SHARED_CAP_GB \
   SBX_TRACE_DIR SBX_PARTITION SBX_TIME SBX_EXCLUDE SBX_NODE_NET SBX_PORT_RANGE SBX_PYTHON SBX_DAEMON_ARGS \
   SBX_MAX_SLOTS SBX_JOB_NAME SBX_LOGS SBX_REGISTRY
+# the autoscaler's settings (slurm/autoscale.py reads them from its environment)
+for _v in $(compgen -v SBX_AS_); do export "${_v?}"; done; unset _v
