@@ -127,6 +127,11 @@ the wider set and every thread of its runsc processes is then narrowed with `sch
 - The floor is 4 cores because pinning to exactly one core broke real tasks: thread pools sized from the visible CPU
   count (PyTorch, BLAS, uv) spin on one core, and the sandbox's netstack shares it. The cost is that a `cpu=1` task
   can run up to 4x faster than under a hard quota when the node has room.
+- `/sys/fs/cgroup` holds `cpu.max` (`cpu` x 100000 per 100000) and `cpu.weight` (100), bound read-only from a
+  per-sandbox host directory, as a cgroup v2 container shows them. Libraries that size thread or process pools from
+  the cgroup quota (joblib/loky reads `cpu.max`) then start `cpu` workers rather than one per visible CPU. The files
+  only describe the quota. gVisor's own cgroupfs is not used: its v1 cpu values come from a host cgroup we do not
+  have, and its v2 `cpu.max` starts at `max`.
 - A time quota by SIGSTOP/SIGCONT does not work. It matched a hard quota's throughput, but it crashed 3 of 15
   fresh sandboxes: a stop during systrap's ptrace attach to a new stub panics the sentry.
 

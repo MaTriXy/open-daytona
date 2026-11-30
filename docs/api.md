@@ -10,7 +10,7 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
 
 | method and path | body / query | returns |
 |---|---|---|
-| `POST /v1/sandboxes` | `image` or `dockerfile` (+ `build_context`), `cpu`, `memory` (GiB), `disk_gb`, `labels`, `network_block_all`, `idle_ttl_sec`, `ttl_sec`, `request_id`, `workdir`, `queue_timeout_sec` (gateway) | the sandbox (below) plus `build_secs`, `start_secs`, `cached` |
+| `POST /v1/sandboxes` | `image` or `dockerfile` (+ `build_context`), `cpu`, `memory` (GiB), `disk_gb`, `labels`, `network_block_all`, `idle_ttl_sec`, `ttl_sec`, `request_id`, `workdir` (where commands start; default the image's WORKDIR, else the image user's home), `queue_timeout_sec` (gateway) | the sandbox (below) plus `build_secs`, `start_secs`, `cached` |
 | `GET /v1/sandboxes[?label=k=v]` | | `{"sandboxes": [...]}` |
 | `DELETE /v1/sandboxes?label=k=v` | | `{"deleted": [ids]}` |
 | `GET /v1/sandboxes/<id>` | | the sandbox: `id`, `image_key`, `labels`, `cpu`, `memory_gb`, `disk_gb`, `cpus`, `created`, `last_active`, `workdir`, `lost`, `stopped`, `running_execs`, `oom_kills`, memory figures |

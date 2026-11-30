@@ -233,7 +233,8 @@ The middle column describes a typical cgroup-based hosted sandbox service.
 | | hosted sandbox | open-daytona |
 |---|---|---|
 | Memory | `memory.max` with no swap; the kernel OOM killer kills the largest process (exit code 137) and the sandbox lives on | the same outcome, enforced by polling every 50 ms because there is no cgroup; page cache is not counted |
-| CPU | `nproc` shows the host's CPUs; a `cpu.max` quota holds the sandbox to `cpu` cores | `nproc` shows 48 CPUs by default; the sandbox runs on `max(cpu, 4)` pinned cores shared with other sandboxes, with no quota within them |
+| CPU | `nproc` shows the host's CPUs; a `cpu.max` quota holds the sandbox to `cpu` cores | `nproc` shows 48 CPUs by default; `/sys/fs/cgroup/cpu.max` shows the `cpu` quota (read-only, so thread pools such as joblib's size from it); the sandbox runs on `max(cpu, 4)` pinned cores shared with other sandboxes, with no quota within them |
+| Working directory | the image's WORKDIR, else the user's home | the same |
 | Network | own network namespace; inbound access through preview URLs or published ports | own gVisor network stack; outbound TCP and UDP through the node; no inbound connections; `network_block_all` for none |
 | Disk | per-sandbox quota | per-sandbox overlay capped at `disk_gb`; past it, ENOSPC inside that sandbox only |
 

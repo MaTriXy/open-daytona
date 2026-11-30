@@ -34,7 +34,8 @@ on the overlay instead of mounting a sentry-memory tmpfs there.
 No per-sandbox cgroups exist (none are delegated on a typical cluster, hence --ignore-cgroups). CPU: the sandbox sees
 --visible-cpus CPUs and runs on max(cpu, --min-cores) of the job's cores, the least-used ones at that moment
 (Sandbox.start / narrow_cpus); cores are shared between sandboxes and nothing caps a sandbox below them, so `cpu` is a
-floor, not a quota. Memory: memenforce.py kills the largest process of a sandbox past its declared memory (rc 137; the
+floor, not a quota. /sys/fs/cgroup shows the cgroup v2 cpu.max (`cpu` x 100000 per 100000) and cpu.weight a hosted
+sandbox shows, read-only (Sandbox.cgroup_files), so thread pools size themselves from `cpu`; nothing enforces it. Memory: memenforce.py kills the largest process of a sandbox past its declared memory (rc 137; the
 sandbox survives). Admission control refuses a create when the
 memory the job is charged for (max of: the sum over sandboxes of the sentry memory file's committed bytes plus the
 runsc processes' anonymous RSS, and the job cgroup's non-file memory) plus a reserve would exceed the job's
@@ -638,6 +639,28 @@ def rss_anon_kb(pid):
     return 0
 
 
+def start_dir(img, dockerfile, rootfs):
+    """Where a command starts when the create names no workdir, as in a hosted sandbox (Daytona): the image's WORKDIR
+    when the image config or the Dockerfile sets one, else the home of the image's USER (root's: /root), so a shell
+    prompt shows `~` as it does there. Recorded hosted rollouts agree on both cases (35 with a WORKDIR started there,
+    22 without one in ~). A home that is not a directory in the image gives /, which runsc exec --cwd needs."""
+    wd = img.get("workdir") or "/"
+    if wd != "/" or (img.get("image_config") or {}).get("WorkingDir") or \
+            re.search(r"(?im)^\s*WORKDIR\s", dockerfile or ""):
+        return wd
+    user = str(img.get("user") or "root").split(":")[0]
+    home = "/root" if user in ("root", "0") else None
+    try:
+        for line in open(builder.inroot(rootfs, "/etc/passwd")):
+            f = line.rstrip("\n").split(":")
+            if len(f) >= 6 and user in (f[0], f[2]):
+                home = f[5] or home
+                break
+    except OSError:
+        pass
+    return home if home and os.path.isdir(builder.inroot(rootfs, home)) else "/"
+
+
 def job_cgroup_dir():
     try:
         for line in open("/proc/self/cgroup"):
@@ -954,6 +977,10 @@ class Sandbox:
         for dst, src, ro in m.get("extra_mounts") or ():
             c["mounts"].append({"destination": dst, "type": "bind", "source": src,
                                 "options": ["rbind", "ro" if ro else "rw"]})
+        if m.get("image_key"):  # task sandboxes; image-build sandboxes have none
+            c["mounts"] = [x for x in c["mounts"] if not x["destination"].startswith("/sys/fs/cgroup")]
+            c["mounts"].append({"destination": "/sys/fs/cgroup", "type": "bind", "source": self.cgroup_files(),
+                                "options": ["rbind", "ro"]})
         with open(os.path.join(bundle, "config.json"), "w") as f:
             json.dump(c, f)
         # CPU (a hosted cgroup sandbox typically shows the host's CPU count in nproc and holds the sandbox to `cpu`
@@ -1057,6 +1084,20 @@ class Sandbox:
         self.helpers = []
         self.meta.pop("holder_pid", None)
         self.meta.pop("netproxy_pid", None)
+
+    def cgroup_files(self):
+        """The directory bound read-only at /sys/fs/cgroup: the CPU limit files of a cgroup v2 container with this
+        sandbox's `cpu` (as a hosted sandbox shows them: cpu=1 -> cpu.max `100000 100000`, cpu.weight 100). Thread
+        pools size themselves from cpu.max (joblib/loky's _cpu_count_cgroup reads /sys/fs/cgroup/cpu.max first); with
+        nothing there, n_jobs=-1 in a cpu=1 sandbox starts one worker per visible CPU and can run out of memory. The
+        files describe the quota; nothing here enforces it (CPU: docs/design.md). A host directory, since gVisor's own
+        cgroupfs takes its cpu values from a host cgroup we do not have (v1) or starts at `max` (v2)."""
+        d = os.path.join(self.d, "cgroup")
+        os.makedirs(d, exist_ok=True)
+        for name, text in (("cpu.max", "%d 100000\n" % (int(self.meta["cpu"]) * 100000)), ("cpu.weight", "100\n")):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        return d
 
     def narrow_cpus(self):
         """Pin every thread of this sandbox's runsc processes (sentry, gofer) and their descendants (the systrap stubs
@@ -1791,7 +1832,8 @@ class Server:
             # error: unable to attach"); runsc's own CPU limits need a cgroup it creates (docs/design.md, "CPU").
             cpus = self.pick_cpus(max(cpu, self.a.min_cores))
             meta = {"id": sid, "image_key": key, "image": body.get("image"), "env": env,
-                    "workdir": body.get("workdir") or img.get("workdir") or "/", "labels": body.get("labels") or {},
+                    "workdir": body.get("workdir") or start_dir(img, body.get("dockerfile"), self.images.rootfs(key)),
+                    "labels": body.get("labels") or {},
                     "cpu": cpu, "memory": mem, "disk_gb": disk, "cpus": cpus,
                     "network_block_all": bool(body.get("network_block_all")), "net_mode": self.a.net_mode,
                     "idle_ttl_sec": float(body.get("idle_ttl_sec") or self.a.idle_ttl),

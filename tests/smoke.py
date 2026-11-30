@@ -1,6 +1,7 @@
 """Smoke test through the HTTP API (a daemon or a gateway): create from a Dockerfile with RUN steps, exec as root and
 as a non-root user, timeout, exit code and merged stderr, file write/read, memory limit (largest process killed with
 rc 137, the sandbox survives), disk limit (ENOSPC), stop and start keeping files and ending processes, outbound network (skipped with --no-net), delete.
+The cgroup CPU files (cpu.max for `cpu`, read-only) and the starting directory (WORKDIR, else the user's home) too.
 usage: python3 smoke.py [--url URL] [--no-net]      (token: SBX_TOKEN / SBX_TOKEN_FILE)
 Exit 0 only if every check passes.
 """
@@ -31,6 +32,10 @@ check("create", sid, "%.1fs build=%ss start=%ss" % (time.time() - t, sb.get("bui
 try:
     rc, out = c.exec(sid, "id -u; pwd; cat /etc/smoke-built; nproc", timeout=30)
     check("exec_root", rc == 0 and out.split()[:3] == ["0", "/app", "built"], out)
+    rc, out = c.exec(sid, "cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.weight; echo 1 > /sys/fs/cgroup/cpu.max "
+                          "2>/dev/null && echo writable", timeout=30)
+    check("cgroup_cpu_max", rc != 0 and out.split("\n")[:2] == ["100000 100000", "100"] and "writable" not in out,
+          out.strip())
     rc, out = c.exec(sid, 'id -un; echo "FOO=$FOO"', user="agent", env={"FOO": "a b"}, timeout=30)
     check("exec_nonroot_env", rc == 0 and out.startswith("agent") and "FOO=a b" in out, out)
     t = time.time()
@@ -75,9 +80,12 @@ finally:
 
 # COPY from a build context: files 0664 and directories 0775, as hosted sandbox images hold them
 ctx = {"conf/app.conf": base64.b64encode(b"x\n").decode(), "conf/sub/inner.txt": base64.b64encode(b"y\n").decode()}
-sb2 = c.create(dockerfile="FROM debian:bookworm-slim\nCOPY conf/ /etc/ctxtest/\n", build_context=ctx, cpu=1, memory=1,
+sb2 = c.create(dockerfile="FROM debian:bookworm-slim\nCOPY conf/ /etc/ctxtest/\n", build_context=ctx, cpu=2, memory=1,
                disk_gb=1, labels={"run": "smoke"})
 try:
+    # no WORKDIR in the image: commands start in the user's home (/root), and cpu.max follows cpu
+    rc, out = c.exec(sb2["id"], "pwd; cat /sys/fs/cgroup/cpu.max", timeout=30)
+    check("home_start_cpu2", rc == 0 and out.split("\n")[:2] == ["/root", "200000 100000"], out.strip())
     rc, out = c.exec(sb2["id"], "stat -c '%a %n' /etc/ctxtest/app.conf /etc/ctxtest/sub /etc/ctxtest/sub/inner.txt",
                      timeout=30)
     modes = [ln.split()[0] for ln in out.split("\n") if ln.strip()]
