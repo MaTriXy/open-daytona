@@ -1,19 +1,16 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-dark.svg">
-    <img src="docs/assets/lockup-light.svg" width="480" alt="open-daytona">
+    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/lockup-tag2-dark.svg">
+    <source media="(max-width: 600px)" srcset="docs/assets/lockup-tag2-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-tag-dark.svg">
+    <img src="docs/assets/lockup-tag-light.svg" width="717" alt="open-daytona: High-fidelity agent sandboxes on any hardware you already have">
   </picture>
 </p>
 
-<p align="center">High-fidelity agent sandboxes on any hardware you&nbsp;already&nbsp;have</p>
-
 <p align="center">
   <a href="https://github.com/andylizf">Zhifei Li</a> · Princeton University
-</p>
-
-<p align="center">
-| <a href="docs/design.md"><b>Design</b></a> | <a href="docs/api.md"><b>HTTP API</b></a> | <a href="docs/daytona-compat.md"><b>Daytona SDK</b></a> | <a href="skills/README.md"><b>Agent skills</b></a> |
-<!-- Website link: | <a href="https://zhifei.li/open-daytona/"><b>Website</b></a> | goes here once GitHub Pages serves site/. -->
+  <br>
+  <a href="docs/design.md"><b>Design</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/api.md"><b>HTTP&nbsp;API</b></a>&nbsp;&nbsp;·&nbsp; <a href="docs/daytona-compat.md"><b>Daytona&nbsp;SDK</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="skills/README.md"><b>Agent&nbsp;skills</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://zhifei.li/open-daytona/"><b>Website</b></a>
 </p>
 
 <p align="center">
@@ -22,9 +19,7 @@
   <a href="https://gvisor.dev"><img src="https://img.shields.io/badge/runtime-gVisor-4285F4.svg" alt="Runtime: gVisor"></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B_%C2%B7_stdlib_only-3776AB.svg?logo=python&logoColor=white" alt="Python 3.9+, standard library only">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green.svg" alt="License: Apache 2.0"></a>
-</p>
-
-<p align="center">
+  <br>
   <sub>Not affiliated with or endorsed by Daytona Platforms, Inc. Daytona is a trademark of its owner.</sub>
 </p>
 
