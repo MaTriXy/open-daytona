@@ -4,6 +4,8 @@ docs/daytona-compat.md lists as supported, and print PASS/FAIL per check. The in
 
 usage, SDK 0.x: DAYTONA_API_URL=http://<gateway>:8790/api    DAYTONA_API_KEY=<pool token> python daytona_sdk_test.py
 usage, SDK 2.x: DAYTONA_V2_API_URL=http://<gateway>:8790/api/v2 DAYTONA_API_KEY=<pool token> python daytona_sdk_test.py
+With SDK 2.x and DAYTONA_V0_API_URL=http://<gateway>:8790/api set, the 0.x suite runs through the 2.x root's
+bundled 0.x client, `AsyncDaytona().v0` (needs `pip install "daytona[v0-sdk]"`).
 """
 import asyncio, importlib.metadata, os, sys, time, uuid
 
@@ -22,12 +24,19 @@ PERSIST_2 = "pwd; echo $FOO; greet x"
 PERSIST_WANT = ["/tmp/sp", "bar", "hi-x"]
 
 
-async def suite_v0():
-    from daytona import (AsyncDaytona, CreateSandboxFromImageParams, DaytonaConfig, Image, ListSandboxesQuery,
-                         Resources, SessionExecuteRequest)
-    from daytona.common.errors import DaytonaError, DaytonaNotFoundError
-
-    d = AsyncDaytona(DaytonaConfig(api_key=os.environ["DAYTONA_API_KEY"], api_url=os.environ["DAYTONA_API_URL"]))
+async def suite_v0(via_root=False):
+    if via_root:  # SDK 2.x: the bundled 0.x client, pointed here by DAYTONA_V0_API_URL
+        from daytona import AsyncDaytona, DaytonaConfig
+        from daytona.v0 import (CreateSandboxFromImageParams, DaytonaError, DaytonaNotFoundError, Image,
+                                ListSandboxesQuery, Resources, SessionExecuteRequest)
+        root = AsyncDaytona(DaytonaConfig(api_key=os.environ["DAYTONA_API_KEY"]))
+        d = root.v0
+    else:
+        from daytona import (AsyncDaytona, CreateSandboxFromImageParams, DaytonaConfig, Image, ListSandboxesQuery,
+                             Resources, SessionExecuteRequest)
+        from daytona.common.errors import DaytonaError, DaytonaNotFoundError
+        root = d = AsyncDaytona(DaytonaConfig(api_key=os.environ["DAYTONA_API_KEY"],
+                                              api_url=os.environ["DAYTONA_API_URL"]))
     tag = uuid.uuid4().hex[:8]
     labels = {"suite": "open-daytona-sdk-test", "tag": tag}
     t = time.time()
@@ -130,7 +139,7 @@ async def suite_v0():
         check("build_context_refused", False)
     except DaytonaError as e:
         check("build_context_refused", "not supported" in str(e), str(e)[:160])
-    await d.close()
+    await root.close()
 
 
 async def suite_v2():
@@ -222,8 +231,9 @@ async def suite_v2():
 
 
 def main():
-    print("daytona SDK %s" % SDK, flush=True)
-    asyncio.run(suite_v0() if SDK.startswith("0.") else suite_v2())
+    via_root = not SDK.startswith("0.") and bool(os.environ.get("DAYTONA_V0_API_URL"))
+    print("daytona SDK %s%s" % (SDK, ", 0.x suite through AsyncDaytona().v0" if via_root else ""), flush=True)
+    asyncio.run(suite_v0() if SDK.startswith("0.") else suite_v0(via_root=True) if via_root else suite_v2())
     print("FAILED: %s" % ", ".join(fails) if fails else "ALL PASSED")
     return 1 if fails else 0
 

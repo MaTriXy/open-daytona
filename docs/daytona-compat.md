@@ -7,9 +7,10 @@ official `daytona` Python SDK speaks:
 |---|---|---|---|
 | 0.x, e.g. `pip install "daytona<1"`; Harbor pins `daytona>=0.210,<1` | 0.x API and toolbox | `DAYTONA_API_URL=http://<gateway>:8790/api` | `gateway/daytona_compat.py` |
 | 2.x, what a plain `pip install daytona` gives | v2 | `DAYTONA_V2_API_URL=http://<gateway>:8790/api/v2` | `gateway/daytona_v2.py` |
+| 2.x's bundled 0.x client, `Daytona().v0` or `AsyncDaytona().v0`; needs `pip install "daytona[v0-sdk]"` | 0.x API and toolbox | `DAYTONA_V0_API_URL=http://<gateway>:8790/api` | `gateway/daytona_compat.py` |
 
-Both take the pool's bearer token as the API key: `DAYTONA_API_KEY=$(cat ~/.config/open-daytona/token)`.
-`--no-daytona-api` turns both off. If clients reach the gateway under a different address than the `Host` header it
+Each takes the pool's bearer token as the API key: `DAYTONA_API_KEY=$(cat ~/.config/open-daytona/token)`.
+`--no-daytona-api` turns both layers off. If clients reach the gateway under a different address than the `Host` header it
 sees (a proxy, a tunnel), pass `--public-url http://<address>` so the toolbox URLs it hands out are reachable.
 
 Not affiliated with or endorsed by Daytona Platforms, Inc. Daytona is a trademark of its owner.
@@ -18,10 +19,12 @@ Not affiliated with or endorsed by Daytona Platforms, Inc. Daytona is a trademar
 
 `tests/daytona_sdk_test.py` drives the unmodified SDK's async client through every call marked tested below, against
 a gateway and a real node on a Linux VM, and checks each call's visible result: 21 of 21 checks pass with `daytona`
-0.234.0 and 20 of 20 with `daytona` 2.3.0. Other versions were not tested. The behavior column says what the layer
-does; for create, the test checks that the sandbox runs and that its env vars and labels apply, not each resource
-mapping. SDK 2.x's bundled 0.x client, `Daytona().v0`, always connects to Daytona's own service (its source passes
-that URL explicitly) and cannot be pointed here. Below, `d` is an `AsyncDaytona()` client.
+0.234.0 and 20 of 20 with `daytona` 2.3.0. With `DAYTONA_V0_API_URL` set and 2.3.0 installed, the test runs the 0.x
+checks through `AsyncDaytona().v0`, and 21 of 21 pass. That client ignores `DAYTONA_API_URL` and, without
+`DAYTONA_V0_API_URL`, connects to Daytona's own service. Other versions were not tested. The behavior column says what
+the layer does; for create, the test checks that the sandbox runs and that its env vars and labels apply, not each
+resource mapping. Below, `d` is an `AsyncDaytona()` client; for 2.x's bundled 0.x client, the SDK 0.x table's `d` is
+`AsyncDaytona().v0`.
 
 `tests/admission_test.py sdk` covers the admission queue with both SDKs, against a gateway forced to a capacity of
 3: a create that has to wait shows `creating` (0.x) or `queued` (2.x), then reaches `started` when a slot frees and
