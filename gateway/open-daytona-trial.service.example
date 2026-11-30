@@ -1,0 +1,13 @@
+# ~/.config/systemd/user/open-daytona-trial.service on the host that runs the public trial (docs/trial.md). Replace
+# /path/to/open-daytona. The front listens on 127.0.0.1 only; cloudflared publishes it.
+# `systemctl --user kill -s USR1 open-daytona-trial` turns the kill switch on (docs/trial.md, "Kill switch").
+[Unit]
+Description=open-daytona public trial front
+
+[Service]
+ExecStart=/usr/bin/python3 -I /path/to/open-daytona/gateway/trial.py --config %h/.config/open-daytona-trial/trial.json --log %h/.local/share/open-daytona-trial/front.log
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

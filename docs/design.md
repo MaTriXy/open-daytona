@@ -26,8 +26,11 @@ Each sandbox is a `runsc run --detach` of an OCI bundle:
   read-only lower layer; writes go to the sandbox's own disk-backed filestore, capped at `disk_gb`, so a full disk is
   ENOSPC inside that sandbox only.
 - Docker's default capability set, a keep-alive `sh` as PID 1, a 64 MiB `/dev/shm`, the host's `resolv.conf` (or
-  systemd-resolved's upstream list when the host points at a loopback stub, which a sandbox cannot reach), and a
-  per-sandbox `/etc/hosts` whose hostname is a UUID.
+  systemd-resolved's upstream list when the host points at a loopback stub, which a sandbox cannot reach; under
+  `--net-mode egress`, one naming no host nameserver or search domain), and a per-sandbox `/etc/hosts` whose
+  hostname is a UUID.
+- An image's ENV is kept in Apptainer's layout, `/.singularity.d/env` inside its rootfs, where sandboxes see it;
+  `--clean-rootfs` keeps it beside the rootfs instead (such images get keys of their own).
 - Images record their non-root owners and setuid/setgid modes at build time (the host cannot hold them); a new
   sandbox gets them back with one `chown`/`chmod` script.
 
@@ -54,6 +57,21 @@ in different sandboxes never collide.
   node's own loopback is excluded.
 - This needs no `/dev/net/tun` (often missing on cluster nodes, which rules out slirp4netns and pasta).
 - Nothing outside can connect in. `network_block_all` gives `--network=none`.
+- `--net-mode egress` (the public trial's pool, [trial.md](trial.md)) limits every sandbox, and every Dockerfile RUN
+  step, to the hosts of `--egress-allow`. `netproxy.py` and the netgofer it execs run in a network namespace of their
+  own, whose one route leads over a veth pair to a relay in a third namespace at 10.89.0.1:3128; the relay hands each
+  connection to `egressproxy.py`, one per node, in the node's namespace. That proxy takes `CONNECT host:443` and plain
+  `GET http://host/` only for an allowlisted name (an IP never matches), checks the TLS server name against the
+  allowlist too, requires a plain-HTTP Host header to name the requested host, and connects only to public addresses.
+  The Host header inside a TLS connection is out of its sight, so a CDN behind an allowlisted name can serve another
+  site it hosts ([trial.md](trial.md), "Known limits"). Sandboxes get `http_proxy`/`https_proxy`
+  pointing at it, which pip, apt, npm, git and curl honor; a connection to anything else, a raw IP or the sandbox's
+  own DNS included, has no route. The relay's address sits outside the sandbox's 10.88.0.0/24 because gVisor answers
+  that subnet itself, and outside the netgofer's own namespace because netgofer refuses every address that was local
+  there when it started. Each proxied connection is a JSON line in `<job dir>/egress.jsonl`. Since no DNS has a
+  route out, sandboxes and build sandboxes get a resolv.conf whose only nameserver is their own loopback (a lookup
+  without the proxy fails at once), and `/etc/hosts` holds only localhost and the sandbox's hostname, with
+  `network_block_all` too.
 - TCP is processed in the sandbox's netstack on its own cores: one download stream measured 73 MB/s on 1 core and
   150–200 MB/s on 4, against 400 MB/s from the node itself.
 
@@ -66,11 +84,15 @@ The image key is a hash of the image reference, Dockerfile, build context and `I
    every path resolved inside the rootfs so an image symlink never writes outside it. Docker Hub references pinned by
    digest go to a mirror first (`SBX_REGISTRY_MIRROR`, default `mirror.gcr.io`), because a cluster's nodes usually
    share one NAT address and Docker Hub allows 100 anonymous pulls per hour per address.
+   `--registry-mirror-first` sends tag references to the mirror first too; `--dockerhub-auth-file` (`user:token`)
+   makes Docker Hub pulls count against that account instead of the shared anonymous quota.
 2. RUN, COPY and ADD run in a gVisor build sandbox on that base, as Docker runs them: real root inside, so
    `useradd`, `chown` and setuid work; RUN as `/bin/sh -c` with the ENV/ARG values, WORKDIR and USER. The result is
    exported as a numeric-owner tar by a static busybox bound in at `/.sbx-tools`.
 3. Builds run on their own slice of the node's cores (the last eighth, at least 4), up to 12 at a time.
 4. A build failure is cached for 10 minutes and returned as HTTP 422.
+5. The build sandbox has `--build-cpu` cores (4), `--build-mem-gb` of memory (8, held like a sandbox's limit) and
+   `--build-disk-gb` of disk (200); a build whose steps run past `--build-timeout` (3600 s) fails.
 
 Not supported: more than one FROM stage, `ADD <url>`, archive auto-extraction, zstd layers, `COPY --chmod`.
 
@@ -88,6 +110,10 @@ With `--shared-cache DIR` on a filesystem every node mounts, an image is built o
 4. The archives are capped (`--shared-cache-cap-gb`, default 150): past the cap the least recently used go first.
    Never evicted: an image a live sandbox uses on any node, an image being built, an image used in the last 10
    minutes.
+
+Without a shared cache, `--images-cap-gb` caps a node's own image directory: when a new image arrives, the least
+recently used images no sandbox uses are deleted past the cap (as they are when the disk has less than
+`--min-free-gb` free).
 
 `POST /v1/prebuild` (or `SBX_PREBUILD` at pilot start) makes a task list's images present before a node takes
 creates. Each node takes the list in its own shuffled order, so nodes starting together build different images and

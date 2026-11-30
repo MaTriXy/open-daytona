@@ -2,7 +2,7 @@
 a rootfs directory recording every non-root owner and setuid/setgid/sticky mode (pull_image; Docker Hub images by
 digest from a mirror first: see pull_uris), and the Dockerfile helpers (parse_dockerfile, ENV/ARG substitution, COPY
 staging, inroot path resolution inside a rootfs). Image ENV is kept in Apptainer's env-file layout under
-/.singularity.d/env. Python 3.9+, standard library only.
+/.singularity.d/env, or beside the rootfs with ENV_OUTSIDE (env_dir). Python 3.9+, standard library only.
 """
 import base64, glob, hashlib, json, os, platform, re, shlex, shutil, signal, subprocess, time, urllib.request, \
     urllib.error
@@ -80,14 +80,25 @@ def to_docker_uri(ref):
 
 # Docker Hub mirror tried for Docker Hub references (SBX_REGISTRY_MIRROR; empty disables it).
 MIRROR = os.environ.get("SBX_REGISTRY_MIRROR", "mirror.gcr.io")
+MIRROR_FIRST = False   # sbxd --registry-mirror-first: the mirror first for tag references too
+DOCKERHUB_AUTH = ""    # sbxd --dockerhub-auth-file: "user:token", so Docker Hub pulls use that account's quota
+ENV_OUTSIDE = False    # sbxd --clean-rootfs: image ENV files beside the rootfs, so no sandbox sees /.singularity.d
+
+
+def env_dir(rootfs):
+    """Where the image ENV files of `rootfs` live: <rootfs>/.singularity.d/env, or <rootfs>.env with ENV_OUTSIDE."""
+    if ENV_OUTSIDE:
+        return rootfs.rstrip("/") + ".env"
+    return os.path.join(rootfs, ".singularity.d", "env")
 
 
 def pull_uris(ref):
     """Where to pull `ref` from, in order. Docker Hub allows 100 anonymous pulls per hour per address, and cluster
     nodes usually leave through one NAT address shared with everyone else on the cluster, so a Docker Hub image pinned
     by digest is pulled from a Docker Hub mirror first (the digest makes it the same bytes), Docker Hub second; a tag
-    reference (which the mirror may hold an older copy of) goes to Docker Hub first, the mirror second. Other
-    registries are pulled as given."""
+    reference (which the mirror may hold an older copy of) goes to Docker Hub first, the mirror second, unless
+    MIRROR_FIRST (sbxd --registry-mirror-first) sends it to the mirror first too. Other registries are pulled as
+    given."""
     uri = to_docker_uri(ref)
     registry, repo, _ = _split_ref(ref)
     if registry != "registry-1.docker.io" or not MIRROR:
@@ -98,7 +109,7 @@ def pull_uris(ref):
     if "/" not in rest.split("@")[0].split(":")[0]:
         rest = "library/" + rest
     mirror = "docker://%s/%s" % (MIRROR, rest)
-    return [mirror, uri] if "@sha256:" in uri else [uri, mirror]
+    return [mirror, uri] if "@sha256:" in uri or MIRROR_FIRST else [uri, mirror]
 
 
 def _split_ref(ref):
@@ -186,8 +197,9 @@ def sub_vars(s, env):
 def image_env(rootfs):
     """Image ENV from apptainer's docker2singularity env file, plus the Dockerfile replay ENV."""
     env = {}
-    for fn in sorted(glob.glob(os.path.join(rootfs, ".singularity.d", "env", "10-docker2singularity.sh"))) + \
-            [os.path.join(rootfs, ".singularity.d", "env", "91-dockerfile-replay.sh")]:
+    envd = env_dir(rootfs)
+    for fn in sorted(glob.glob(os.path.join(envd, "10-docker2singularity.sh"))) + \
+            [os.path.join(envd, "91-dockerfile-replay.sh")]:
         try:
             for line in open(fn):
                 m = re.match(r'\s*export\s+(\w+)=(.*)$', line.strip())
@@ -263,7 +275,10 @@ def _registry_session(registry, repo):
                 raise
             params = dict(re.findall(r'(\w+)="([^"]*)"', e.headers.get("WWW-Authenticate", "")))
             q = "service=%s&scope=%s" % (params.get("service", ""), params.get("scope", "repository:%s:pull" % repo))
-            tok = json.loads(_get(params["realm"] + "?" + q, {})[0])
+            auth = {}
+            if DOCKERHUB_AUTH and registry == "registry-1.docker.io":
+                auth["Authorization"] = "Basic " + base64.b64encode(DOCKERHUB_AUTH.encode()).decode()
+            tok = json.loads(_get(params["realm"] + "?" + q, auth)[0])
             headers["Authorization"] = "Bearer " + (tok.get("token") or tok.get("access_token"))
             return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
     return open_url
@@ -338,7 +353,7 @@ def pull_image(ref, dest, blog):
     """Pull `ref` (docker://-style reference) into the directory `dest`, from each source of pull_uris in turn.
     -> {"rc", "secs", "uri", "out", "config" (OCI config object), "owners" {path: (uid, gid, mode)} for entries not
     owned by root:root or carrying setuid/setgid/sticky bits (a chown replay clears those, so the mode is restored)}.
-    The image's ENV goes to dest/.singularity.d/env/10-docker2singularity.sh, which image_env reads."""
+    The image's ENV goes to env_dir(dest)/10-docker2singularity.sh, which image_env reads."""
     t0 = time.time()
     err = ""
     for uri in pull_uris(ref):
@@ -373,7 +388,7 @@ def pull_image(ref, dest, blog):
                 if os.path.isdir(d):
                     os.chmod(d, mode)
                     os.utime(d, (mtime, mtime))
-            envd = os.path.join(dest, ".singularity.d", "env")
+            envd = env_dir(dest)
             os.makedirs(envd, exist_ok=True)
             with open(os.path.join(envd, "10-docker2singularity.sh"), "w") as f:
                 for kv in (cfg.get("config") or {}).get("Env") or []:

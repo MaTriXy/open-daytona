@@ -27,9 +27,11 @@ How a sandbox runs: `runsc --ignore-cgroups --network=sandbox --network-proxy-pa
 --overlay2=root:dir=<sbx>/upper,size=<disk>g` (the daemon runs as root of a user namespace, `unshare -Ur`; see
 Sandbox.start_network for the private network: each sandbox has its own gVisor netstack, loopback and port space, and
 reaches out through a netgofer in the node's network namespace; network_block_all gives --network=none; --net-mode
+egress reaches only the hosts of --egress-allow, through egressproxy.py (docs/design.md, "Network"); --net-mode
 host gives `runsc --rootless --network=host`) on an OCI bundle whose root is the cached image rootfs (shared read-only lower; every write lands in the sandbox's own
 disk-backed filestore under <sbx>/upper, capped at disk_gb, so a full disk is ENOSPC inside that sandbox only). Docker's
-default capability set; the host's resolv.conf bound in, and a per-sandbox /etc/hosts (10.88.0.2 and the hostname, a UUID). The image has a placeholder in /tmp so runsc keeps /tmp
+default capability set; the host's resolv.conf bound in (--net-mode egress: one naming no host nameserver or search
+domain), and a per-sandbox /etc/hosts (10.88.0.2 and the hostname, a UUID). The image has a placeholder in /tmp so runsc keeps /tmp
 on the overlay instead of mounting a sentry-memory tmpfs there.
 No per-sandbox cgroups exist (none are delegated on a typical cluster, hence --ignore-cgroups). CPU: the sandbox sees
 --visible-cpus CPUs and runs on max(cpu, --min-cores) of the job's cores, the least-used ones at that moment
@@ -58,6 +60,34 @@ DOCKER_CAPS = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP
                "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT",
                "CAP_KILL", "CAP_AUDIT_WRITE"]
 TMP_PLACEHOLDER = ".sbx-keep"
+# --net-mode egress default allowlist: package indexes and code/model hosts
+DEFAULT_EGRESS_ALLOW = ",".join([
+    "pypi.org", "files.pythonhosted.org", "deb.debian.org", "security.debian.org", "archive.ubuntu.com",
+    "security.ubuntu.com", "ports.ubuntu.com", "registry.npmjs.org", "github.com", "codeload.github.com",
+    "objects.githubusercontent.com", "huggingface.co", "cdn-lfs.huggingface.co", "*.cdn-lfs.huggingface.co",
+    "cdn-lfs.hf.co", "*.hf.co"])
+# --net-mode egress: the one address a sandbox's network reaches (netproxy.py's relay to egressproxy.py). Outside the
+# sandbox's own 10.88.0.0/24: gVisor answers connections to an address on that subnet itself (refused), never the
+# netgofer.
+EGRESS_ADDR = "10.89.0.1:3128"
+# --net-mode egress: the resolv.conf of sandboxes and build sandboxes. No DNS has a route out of an egress sandbox (the
+# proxy resolves the names it is asked for), so none of the node's nameservers or search domains are shown: a name
+# looked up without the proxy fails at once on the sandbox's own loopback.
+EGRESS_RESOLV_CONF = ("# No DNS in this sandbox: http_proxy and https_proxy name the egress proxy, which resolves the hosts "
+                      "it allows.\nnameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
+
+
+def die_with_parent():
+    """preexec_fn: SIGKILL this child when the daemon exits (PR_SET_PDEATHSIG), so no helper outlives it."""
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+
+
+def egress_env():
+    """Proxy variables for an egress-mode sandbox or build step: pip, apt, npm, git, curl and requests honour them."""
+    url = "http://" + EGRESS_ADDR
+    return {"http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url,
+            "no_proxy": "localhost,127.0.0.1,::1", "NO_PROXY": "localhost,127.0.0.1,::1"}
 
 
 class ApiError(Exception):
@@ -107,6 +137,8 @@ def image_key(spec):
         key["context_umask"] = CONTEXT_UMASK
     if builder.ARCH != "amd64":  # amd64 stays out of the key; other platforms get their own images
         key["arch"] = builder.ARCH
+    if builder.ENV_OUTSIDE:  # --clean-rootfs images differ (no /.singularity.d); other keys stay as they were
+        key["env_outside"] = True
     body = json.dumps(key, sort_keys=True)
     import hashlib
     return hashlib.sha256(body.encode()).hexdigest()[:32]
@@ -541,12 +573,28 @@ class ImageCache:
         except OSError:
             pass
 
+    cap_gb = 0  # --images-cap-gb: size cap of this node's images (0: none)
+
     def gc(self):
-        """Delete least-recently-used images no live sandbox uses while the disk has less than min_free_gb free."""
+        """Delete least-recently-used images no live sandbox uses while the disk has less than min_free_gb free, or
+        while this node's images take more than cap_gb (a meta's rootfs_bytes; du for one that lacks it)."""
         def free_gb():
             st = os.statvfs(self.root)
             return st.f_bavail * st.f_frsize / GB
-        if free_gb() >= self.min_free_gb:
+        sizes = {}
+        if self.cap_gb > 0:
+            for k in os.listdir(self.root):
+                mp = os.path.join(self.root, k, "meta.json")
+                if os.path.exists(mp):
+                    try:
+                        sizes[os.path.join(self.root, k)] = json.load(open(mp)).get("rootfs_bytes") or \
+                            du(os.path.join(self.root, k))
+                    except (OSError, ValueError):
+                        pass
+
+        def ok():
+            return free_gb() >= self.min_free_gb and (self.cap_gb <= 0 or sum(sizes.values()) <= self.cap_gb * GB)
+        if ok():
             return
         jobs_alive = {n for n in os.listdir(os.path.dirname(self.root)) if n.startswith("job-")}
         cands = []
@@ -560,8 +608,9 @@ class ImageCache:
                 continue
             cands.append((os.path.getmtime(mp), d))
         for _, d in sorted(cands):
-            if free_gb() >= self.min_free_gb:
+            if ok():
                 break
+            sizes.pop(d, None)
             LOG("image_gc", dir=d)
             os.rename(d, d + ".gc")
             rmtree(d + ".gc")
@@ -827,7 +876,7 @@ class Sandbox:
         m = self.meta
         if m.get("network_block_all"):
             net = ["--network=none"]
-        elif m.get("net_mode", "host") == "private":
+        elif m.get("net_mode", "host") in ("private", "egress"):
             net = ["--network=sandbox", "--netgofer=off", "--network-proxy-path=" + self.np_sock()]
         else:
             net = ["--network=host"]
@@ -868,9 +917,13 @@ class Sandbox:
             if h.poll() is not None:
                 raise ApiError(500, "network holder failed: %s" % open(os.path.join(self.d, "holder.out")).read()[-500:])
             time.sleep(0.02)
-        np = subprocess.Popen(["/usr/bin/python3", "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                                     "netproxy.py"),
-                               self.np_sock(), SRV.netgofer, self.cid],
+        argv = ["/usr/bin/python3", "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "netproxy.py"),
+                self.np_sock(), SRV.netgofer, self.cid]
+        if m.get("net_mode") == "egress":
+            # the netgofer runs in a namespace whose one route leads to EGRESS_ADDR, the relay netproxy.py sets up
+            # to the node's egress proxy (egressproxy.py); see netproxy.py
+            argv = ["unshare", "-n"] + argv + ["--egress-relay", SRV.egress_sock, EGRESS_ADDR]
+        np = subprocess.Popen(argv,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=open(os.path.join(self.d, "netproxy.err"), "wb"), start_new_session=True)
         line = np.stdout.readline()
@@ -879,9 +932,13 @@ class Sandbox:
             raise ApiError(500, "netproxy failed: %s" % open(os.path.join(self.d, "netproxy.err")).read()[-500:])
         m["netproxy_pid"] = np.pid
         self.helpers.append(np)
-        with open(os.path.join(self.d, "hosts"), "w") as f:
-            f.write("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.88.0.2\t%s\n" % self.hostname())
+        self.write_hosts("10.88.0.2")
         return "/proc/%d/ns/net" % h.pid
+
+    def write_hosts(self, addr):
+        """The sandbox's own /etc/hosts: localhost, and its hostname at `addr`."""
+        with open(os.path.join(self.d, "hosts"), "w") as f:
+            f.write("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n%s\t%s\n" % (addr, self.hostname()))
 
     def np_sock(self):
         """The network-proxy socket: in the daemon's short socket dir, since a Unix socket path is limited to 107 bytes
@@ -957,7 +1014,7 @@ class Sandbox:
         p["env"] = ["%s=%s" % kv for kv in m["env"].items()]
         p["capabilities"] = {k: list(DOCKER_CAPS) for k in ("bounding", "effective", "permitted")}
         hosts = "/etc/hosts"
-        if m.get("net_mode") == "private" and not m.get("network_block_all"):
+        if m.get("net_mode") in ("private", "egress") and not m.get("network_block_all"):
             t_net = now()
             nspath = self.start_network()
             self.phases["network"] = round(now() - t_net, 3)
@@ -967,6 +1024,9 @@ class Sandbox:
             hosts = os.path.join(self.d, "hosts")
         else:
             c["linux"]["namespaces"] = [n for n in c["linux"]["namespaces"] if n["type"] != "network"]
+            if m.get("net_mode") == "egress":  # network_block_all: still none of the node's own names
+                self.write_hosts("127.0.1.1")
+                hosts = os.path.join(self.d, "hosts")
         c["mounts"] = [x for x in c["mounts"] if x["destination"] not in ("/etc/resolv.conf", "/etc/hosts")]
         # /dev/shm as Docker gives it: a 64 MiB tmpfs of its own (writes past it fail). runsc's default spec has none,
         # so /dev/shm would be part of /dev's unbounded tmpfs.
@@ -1039,7 +1099,7 @@ class Sandbox:
         bundle = os.path.join(self.d, "bundle")
         cfg_p = os.path.join(bundle, "config.json")
         c = json.load(open(cfg_p))
-        if m.get("net_mode") == "private" and not m.get("network_block_all"):
+        if m.get("net_mode") in ("private", "egress") and not m.get("network_block_all"):
             nspath = self.start_network()
             for n in c["linux"]["namespaces"]:
                 if n["type"] == "network":
@@ -1441,6 +1501,8 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
             elif instr == "USER":
                 user = rest
         os.rename(base, rootfs)
+        if builder.ENV_OUTSIDE:
+            os.rename(builder.env_dir(base), builder.env_dir(rootfs))
         _write_env(rootfs, benv)
         rec.update(ok=True, env=benv, workdir=wd, user=user, owners=owners, path="pull-only",
                    owners_file_bytes=_owned_bytes(rootfs, owners))
@@ -1455,19 +1517,28 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
     bid = "bld-" + uuid.uuid4().hex[:16]
     d = os.path.join(work, "bsbx")
     os.makedirs(d)
-    cpus = SRV.pick_cpus(4, SRV.build_cpus if SRV.sandboxes else SRV.all_cpus)  # all cores while none runs
+    cpus = SRV.pick_cpus(SRV.a.build_cpu, SRV.build_cpus if SRV.sandboxes else SRV.all_cpus)  # all while none runs
+    deadline = now() + SRV.a.build_timeout
+    enforce_d = os.path.join(SRV.sbx_root, bid)  # memenforce.py holds the build sandbox to --build-mem-gb
     sb = Sandbox(d, {"id": bid, "image_key": None, "rootfs": base, "env": builder.image_env(base), "workdir": "/",
-                     "cpu": 4, "memory": 8, "disk_gb": 200, "cpus": cpus, "net_mode": SRV.a.net_mode,
+                     "cpu": SRV.a.build_cpu, "memory": SRV.a.build_mem_gb, "disk_gb": SRV.a.build_disk_gb,
+                     "cpus": cpus, "net_mode": SRV.a.net_mode,
                      "network_block_all": False, "created": now(),
                      "extra_mounts": [("/.sbx-tools", tools, True)]})
     BB = "/.sbx-tools/busybox"
     try:
         sb.start()
+        if SRV.a.mem_limit == "on":
+            os.makedirs(enforce_d, exist_ok=True)
+            json.dump({"id": bid, "memory_gb": SRV.a.build_mem_gb, "state_dir": sb.state_dir, "runsc": sb.R(),
+                       "cid": sb.cid}, open(os.path.join(enforce_d, "enforce.json"), "w"))
         sb.apply_owners(sorted([u, g, md, p] for p, (u, g, md) in owners.items()), chown=(BB, "chown"))
         rec["base_owners_applied"] = sb.meta.get("owners_applied")
 
         def full_env():
             e = builder.image_env(base)
+            if SRV.a.net_mode == "egress":
+                e.update(egress_env())
             e.update(args)
             e.update(benv)
             e.setdefault("DEBIAN_FRONTEND", "noninteractive")
@@ -1483,6 +1554,9 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
             return q["out"].strip().splitlines()[-1] if q["rc"] == 0 else None
 
         for instr, rest in steps[1:]:
+            if now() > deadline:
+                rec["error"] = "build timed out: its steps took more than %.0f s (--build-timeout)" % SRV.a.build_timeout
+                return rec
             st = {"instr": instr, "arg": rest[:200]}
             rec["steps"].append(st)
             s0 = now()
@@ -1516,6 +1590,8 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
                         os.makedirs(os.path.dirname(fdir), exist_ok=True)
                         tmpd = fdir + ".tmp%d-%s" % (os.getpid(), uuid.uuid4().hex[:6])
                         rr = builder.pull_image(frm[0], tmpd, blog)
+                        if builder.ENV_OUTSIDE:  # only its files are used
+                            rmtree(builder.env_dir(tmpd))
                         if rr["rc"] != 0:
                             rec["error"] = "COPY --from pull failed: " + rr["out"][-1500:]
                             return rec
@@ -1586,8 +1662,13 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
                     argv = ["/bin/sh", "-c", cmd]
                 with open(blog, "ab") as f:
                     f.write(("\n### RUN %s\n" % cmd[:500]).encode())
-                r = sb.bexec(argv, env=full_env(), cwd=wd, user=as_user(), outfile=blog)
+                r = sb.bexec(argv, env=full_env(), cwd=wd, user=as_user(), outfile=blog,
+                             timeout=max(1, deadline - now()))
                 st.update(rc=r["rc"], timeout=r["timeout"])
+                if r["timeout"]:
+                    rec["error"] = "build timed out in RUN %s: its steps took more than %.0f s (--build-timeout)" % (
+                        cmd[:200], SRV.a.build_timeout)
+                    return rec
                 if r["rc"] != 0:
                     rec["error"] = "RUN failed (rc=%s): %s :: %s" % (r["rc"], cmd[:300], r["out"][-1500:])
                     return rec
@@ -1633,13 +1714,18 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
             os.chmod(pth, mode)
             os.utime(pth, (mtime, mtime))
         rec["export_secs"] = round(now() - t0, 2)
+        if builder.ENV_OUTSIDE:  # the base's ENV file was beside it, not in the exported tree
+            shutil.copytree(builder.env_dir(base), builder.env_dir(rootfs))
     finally:
+        rmtree(enforce_d)
         try:
             sb.destroy()
         except Exception:
             pass
         SRV.unpin(cpus)
         rmtree(base)
+        if builder.ENV_OUTSIDE:
+            rmtree(builder.env_dir(base))
     _write_env(rootfs, benv)
     rec.update(ok=True, env=benv, workdir=wd, user=user, owners=owners, path="gvisor-build",
                owners_file_bytes=_owned_bytes(rootfs, owners))
@@ -1647,7 +1733,7 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
 
 
 def _write_env(rootfs, benv):
-    envd = os.path.join(rootfs, ".singularity.d", "env")
+    envd = builder.env_dir(rootfs)
     os.makedirs(envd, exist_ok=True)
     with open(os.path.join(envd, "91-dockerfile-replay.sh"), "w") as f:
         for k, v in benv.items():
@@ -1677,13 +1763,19 @@ class Server:
         self.netgofer = os.path.join(os.path.dirname(a.runsc), "gvisor-bin", "runsc-netgofer")
         self.tools_dir = a.tools_dir or os.path.join(os.path.dirname(a.runsc), "tools")
         self.resolv_conf = pick_resolv_conf(a.resolv_conf)
+        if a.net_mode == "egress" and not a.resolv_conf:
+            os.makedirs(a.job_dir, exist_ok=True)
+            self.resolv_conf = os.path.join(a.job_dir, "resolv.conf")
+            with open(self.resolv_conf, "w") as f:
+                f.write(EGRESS_RESOLV_CONF)
         self.sock_dir = os.path.join(a.job_dir, "s")
         if len(self.sock_dir) > 80:  # room for "/s<16 hex>.sock" within the 107-byte Unix socket path limit
             import tempfile
             self.sock_dir = tempfile.mkdtemp(prefix="sbxd-")
         os.makedirs(self.sock_dir, mode=0o700, exist_ok=True)
-        if a.net_mode == "private" and os.getuid() != 0:
-            raise SystemExit("--net-mode private needs the daemon run as root of a user namespace (unshare -Ur)")
+        self.egress_sock = os.path.join(self.sock_dir, "egress.sock")
+        if a.net_mode in ("private", "egress") and os.getuid() != 0:
+            raise SystemExit("--net-mode private/egress needs the daemon run as root of a user namespace (unshare -Ur)")
         self.token = open(a.token_file).read().strip().encode()
         self.job = os.environ.get("SLURM_JOB_ID", "local%d" % os.getpid())
         self.node = socket.gethostname().split(".")[0]
@@ -1693,6 +1785,7 @@ class Server:
         os.makedirs(self.sbx_root, exist_ok=True)
         self.images = ImageCache(a.images_dir, self.job, max_builds=a.max_builds, min_free_gb=a.min_free_gb,
                                  shared=a.shared_cache or None, shared_cap_gb=a.shared_cache_cap_gb)
+        self.images.cap_gb = a.images_cap_gb
         self.images.live_keys = lambda: {sb.meta["image_key"] for sb in list(self.sandboxes.values())}
         self.mem_alloc = int(a.mem_gb * GB)
         self.reserve = int(a.reserve_gb * GB)
@@ -1826,6 +1919,8 @@ class Server:
             d = os.path.join(self.sbx_root, sid)
             os.makedirs(d)
             env = dict(img["env"])
+            if self.a.net_mode == "egress" and not body.get("network_block_all"):
+                env.update(egress_env())
             # A cpu < min_cores sandbox gets up to min_cores cores, more than a cgroup cpu.max quota would allow. A
             # time quota instead (SIGSTOP/SIGCONT of the sentry and its systrap stubs) crashed 3 of 15 fresh
             # sandboxes: a stop during systrap's ptrace attach to a new stub panics the sentry ("Unknown syscall 56
@@ -2077,6 +2172,21 @@ class Server:
             LOG("enforcer_exit", rc=rc, secs=round(now() - t0, 1))
             time.sleep(2)
 
+    def run_egress(self):
+        """egressproxy.py (--net-mode egress), restarted if it exits; its log is <job dir>/egress.jsonl."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "egressproxy.py")
+        while True:
+            t0 = now()
+            with open(os.path.join(self.job_dir, "egress.err"), "ab") as err:
+                p = subprocess.Popen([sys.executable, "-I", script, "--socket", self.egress_sock,
+                                      "--allow", self.a.egress_allow, "--ports", self.a.egress_ports,
+                                      "--log", os.path.join(self.job_dir, "egress.jsonl")],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                     preexec_fn=die_with_parent)
+            rc = p.wait()
+            LOG("egress_proxy_exit", rc=rc, secs=round(now() - t0, 1))
+            time.sleep(2)
+
     def reaper(self):
         n = 0
         while True:
@@ -2199,7 +2309,7 @@ def route(method, parts, q, body):
         raise ApiError(404, "no such path")
     p = parts[1:]
     if p == ["health"] and method == "GET":
-        return dict(SRV.capacity(), node=SRV.node, job=SRV.job, key=SRV.key, time=now(), arch=builder.ARCH,
+        return dict(SRV.capacity(), node=SRV.node, job=SRV.job, key=SRV.key, time=now(), arch=builder.ARCH, env_outside=builder.ENV_OUTSIDE,
                     images=sorted(k for k in os.listdir(SRV.images.root)
                                   if len(k) == 32 and os.path.exists(os.path.join(SRV.images.root, k, "meta.json"))))
     if p == ["prebuild"] and method == "POST":
@@ -2310,7 +2420,8 @@ def main():
                     help="directory holding a static busybox for image builds (default: <runsc dir>/tools)")
     ap.add_argument("--resolv-conf", default=os.environ.get("SBX_RESOLV_CONF", ""),
                     help="resolv.conf bound into sandboxes (default: the host's, or systemd-resolved's upstream list "
-                         "when the host's points at a loopback stub)")
+                         "when the host's points at a loopback stub; with --net-mode egress, one with no search "
+                         "domain and no nameserver but the sandbox's own loopback)")
     ap.add_argument("--shared-cache", default=os.environ.get("SBX_SHARED_CACHE", ""),
                     help="directory every node mounts, holding <key>.tar.lz4 image archives ('' for none)")
     ap.add_argument("--shared-cache-cap-gb", type=float, default=float(os.environ.get("SBX_SHARED_CAP_GB") or 150),
@@ -2324,8 +2435,31 @@ def main():
                          "one core starves thread pools sized from the visible CPUs (docs/design.md)")
     ap.add_argument("--visible-cpus", type=int, default=48,
                     help="CPU count a sandbox sees (nproc), capped at the job's cores; it runs on its pinned cores")
-    ap.add_argument("--net-mode", default="private", choices=("private", "host"),
-                    help="private: own netstack per sandbox (run under unshare -Ur); host: the node's network")
+    ap.add_argument("--net-mode", default="private", choices=("private", "host", "egress"),
+                    help="private: own netstack per sandbox (run under unshare -Ur); host: the node's network; "
+                         "egress: own netstack, reaching only the hosts of --egress-allow through egressproxy.py "
+                         "(sandboxes and Dockerfile RUN steps alike)")
+    ap.add_argument("--egress-allow", default=os.environ.get("SBX_EGRESS_ALLOW", DEFAULT_EGRESS_ALLOW),
+                    help="--net-mode egress: comma-separated host names a sandbox may reach (*.suffix: subdomains)")
+    ap.add_argument("--egress-ports", default="80,443", help="--net-mode egress: destination ports allowed")
+    ap.add_argument("--clean-rootfs", action="store_true",
+                    help="keep each image's ENV files beside its rootfs instead of in /.singularity.d, so sandboxes "
+                         "and build sandboxes have no such directory (images get keys of their own)")
+    ap.add_argument("--build-cpu", type=int, default=4, help="cores of the sandbox a Dockerfile's RUN steps run in")
+    ap.add_argument("--build-mem-gb", type=float, default=8,
+                    help="memory limit of a build sandbox (held like a sandbox's, when --mem-limit is on)")
+    ap.add_argument("--build-disk-gb", type=int, default=200, help="disk of a build sandbox")
+    ap.add_argument("--build-timeout", type=float, default=3600,
+                    help="seconds a Dockerfile's steps may take in all; past it the build fails (422)")
+    ap.add_argument("--images-cap-gb", type=float, default=0,
+                    help="size cap of this node's image cache: least recently used images no sandbox uses are "
+                         "deleted past it when a new image arrives (0: only --min-free-gb applies)")
+    ap.add_argument("--registry-mirror-first", action="store_true",
+                    help="pull every Docker Hub image from the mirror first (SBX_REGISTRY_MIRROR, mirror.gcr.io), "
+                         "not only digest-pinned ones")
+    ap.add_argument("--dockerhub-auth-file", default=os.environ.get("SBX_DOCKERHUB_AUTH_FILE", ""),
+                    help="file holding user:token for Docker Hub, so pulls count against that account's quota "
+                         "instead of the node's shared anonymous one")
     a = ap.parse_args()
     # Prefer Python 3.11+, whose subprocess starts children with vfork: Python 3.9 forks, holding the GIL while it
     # copies the page tables of a process with ~1000 threads, and at 300 sandboxes per daemon that fork was 73% of the
@@ -2336,7 +2470,7 @@ def main():
     threading.stack_size(512 << 10)
     import faulthandler  # `kill -USR2 <pid>` writes every thread's stack to the stderr log (for a stuck daemon)
     faulthandler.register(signal.SIGUSR2, all_threads=True)  # ~1000 threads under load: smaller stacks, a smaller address space to manage
-    if a.net_mode == "private" and os.getuid() != 0:
+    if a.net_mode in ("private", "egress") and os.getuid() != 0:
         # become root of a fresh user namespace that keeps the node's network (unshare execs in place: same pid)
         os.execvp("unshare", ["unshare", "-Ur", sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
     import resource  # the soft open-file limit is often 1024; hundreds of sandboxes need more
@@ -2346,6 +2480,10 @@ def main():
     if a.reserve_gb is None:
         a.reserve_gb = max(8.0, 0.05 * a.mem_gb)
     LOG = Log(a.log)
+    builder.MIRROR_FIRST = a.registry_mirror_first
+    builder.ENV_OUTSIDE = a.clean_rootfs
+    if a.dockerhub_auth_file:
+        builder.DOCKERHUB_AUTH = open(os.path.expanduser(a.dockerhub_auth_file)).read().strip()
     SRV = Server(a)
     LOG("start", node=SRV.node, job=SRV.job, port=a.port, mem_gb=a.mem_gb, reserve_gb=a.reserve_gb,
         cpus=len(SRV.cpus), cgroup=SRV.cg)
@@ -2356,6 +2494,8 @@ def main():
     threading.Thread(target=SRV.sampler, daemon=True).start()
     threading.Thread(target=SRV.reaper, daemon=True).start()
     threading.Thread(target=SRV.run_enforcer, daemon=True).start()
+    if a.net_mode == "egress":
+        threading.Thread(target=SRV.run_egress, daemon=True).start()
     threading.Thread(target=SRV.images.publisher, daemon=True).start()
     httpd = ThreadingServer((a.bind, a.port), Handler)
 

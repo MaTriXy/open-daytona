@@ -1,0 +1,20 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8800,
+  "public_url": "https://sandbox.zhifei.li",
+  "inner_url": "http://127.0.0.1:8791",
+  "inner_token_file": "~/.config/open-daytona-trial/inner-token",
+  "data_dir": "~/.local/share/open-daytona-trial",
+  "github_client_id": "<OAuth App client id>",
+  "github_client_secret_file": "~/.config/open-daytona-trial/github-client-secret",
+  "min_account_age_days": 30,
+  "max_cpu": 2, "max_memory_gb": 4, "max_disk_gb": 10, "max_ttl_min": 30, "queue_sec": 300,
+  "user_concurrent": 3, "user_per_day": 30, "user_exec_sec_per_day": 3600, "new_images_per_day": 5,
+  "rate_per_sec": 10, "rate_burst": 60,
+  "global_concurrent": 40, "pulls_per_hour": 30,
+  "max_body_bytes": 16777216, "max_dockerfile_bytes": 65536,
+  "image_allowlist": null,
+  "allow_stop_start": false,
+  "log_commands": false,
+  "redact": []
+}

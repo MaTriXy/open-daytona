@@ -10,7 +10,7 @@ set -eu
 JOB=$1
 srun --jobid="$JOB" --overlap -n1 bash -c '
   set -eu; J=$1/job-$2; H=$3
-  cp "$H"/sbxd/sbxd.py "$H"/sbxd/builder.py "$H"/sbxd/netproxy.py "$H"/sbxd/memenforce.py "$J/code/"
+  cp "$H"/sbxd/*.py "$J/code/"
   echo "code sha256: $(cat "$J"/code/*.py | sha256sum | cut -c1-16)"
   pids=$(pgrep -u "$(id -u)" -f -- "$J/code/sbxd.py" || true)
   echo "stopping sbxd pid(s): $pids"; [ -n "$pids" ] && kill $pids

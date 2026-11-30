@@ -44,7 +44,7 @@ fi
 
 # pinned copy of the code and runsc for this job: edits on the shared filesystem never reach a running pilot
 mkdir -p "$CODE"
-cp "$SBX_HOME"/sbxd/sbxd.py "$SBX_HOME"/sbxd/builder.py "$SBX_HOME"/sbxd/netproxy.py "$SBX_HOME"/sbxd/memenforce.py "$CODE"/
+cp "$SBX_HOME"/sbxd/*.py "$CODE"/   # every module: sbxd.py starts egressproxy.py, netproxy.py and memenforce.py from here
 cp "$SBX_HOME"/bin/runsc "$RUNSC"
 cp -r "$SBX_HOME"/bin/gvisor-bin "$JOBD"/   # runsc execs its sentry and netgofer from gvisor-bin/ beside it
 cp -r "$SBX_HOME"/bin/tools "$JOBD"/        # static busybox for the image builder (copy, tar inside the build sandbox)
