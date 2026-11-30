@@ -1,0 +1,31 @@
+# Running a pool on Slurm
+
+1. Clone the repository on the shared filesystem (this path is `SBX_HOME`), run `sbxd/install_runsc.sh` there, and
+   create the token as in the [quickstart](quickstart.md).
+2. Copy `slurm/open-daytona.env.example` to `$SBX_HOME/open-daytona.env` and set what differs on your cluster:
+   node-local scratch, partition and walltime, which node address to listen on, the port range, and optionally a
+   shared image cache directory.
+3. Submit pilots. Each argument is `slot:cores:mem_gb`: a slot number that names the job (`open-daytona-<slot>`) and,
+   with the relay of step 4, picks its tunnel port; then the job's cores and memory. `plan_pilots.sh` suggests shapes from what
+   the partition has free:
+
+   ```bash
+   slurm/plan_pilots.sh <partition> 256          # 256 = target total cores; prints e.g. "0:64:128 1:64:128 2:64:128 3:64:128"
+   slurm/start_pilots.sh 0:64:128 1:64:128 2:64:128 3:64:128
+   ```
+
+   Each pilot starts one daemon on its node and registers it in `$SBX_HOME/registry/`.
+4. Start the gateway where your training jobs can reach it and where it can read the registry:
+
+   ```bash
+   python3 -I gateway/gateway.py --bind <address> --port 8790 --registry-dir $SBX_HOME/registry
+   ```
+
+   If the gateway cannot connect to the compute nodes (the training runs on another cluster), use the reverse-tunnel
+   relay in [docs/relay.md](relay.md).
+5. Point clients at it: `SBX_URL=http://<address>:8790`; for Daytona SDK 0.x `DAYTONA_API_URL=http://<address>:8790/api`,
+   for 2.x `DAYTONA_V2_API_URL=http://<address>:8790/api/v2`, and `DAYTONA_API_KEY=<token>` for either.
+
+Operations: `slurm/reload_daemon.sh <job>` loads new daemon code into a running pilot without losing its sandboxes;
+`slurm/stop_pilots.sh <job>...` packs each pilot's node-local logs and records and cancels it; `slurm/set_mem_limit.sh` changes the memory
+limit on running pilots; `POST /v1/prebuild` builds a task list's images on every node ahead of time.

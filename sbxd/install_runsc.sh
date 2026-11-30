@@ -4,7 +4,7 @@
 #
 # By default on x86_64, runsc comes from this repository's GitHub release: gVisor release-20261116.0 plus the devpts
 # fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal can
-# raise no SIGINT; README, Known gaps). scripts/build_runsc_patched.sh rebuilds it byte for byte; the tarball's sha256
+# raise no SIGINT; docs/known-gaps.md). scripts/build_runsc_patched.sh rebuilds it byte for byte; the tarball's sha256
 # is pinned below and every file in it is checked against the FILES.sha256 it carries. --upstream (or
 # SBX_RUNSC_UPSTREAM=1) installs gVisor's own release from its bucket instead, checked against its sha512 file. There
 # is no patched aarch64 build (see scripts/build_runsc_patched.sh), so aarch64 always gets upstream.
@@ -24,7 +24,7 @@ case "$ARCH" in
   x86_64) ;;
   aarch64)
     if [ -z "$UPSTREAM" ]; then
-      echo "no patched runsc for aarch64: installing upstream gVisor (the C-c gap in the README applies)" >&2
+      echo "no patched runsc for aarch64: installing upstream gVisor (the C-c gap in docs/known-gaps.md applies)" >&2
       UPSTREAM=1
     fi ;;
   *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1 ;;

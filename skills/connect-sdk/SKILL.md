@@ -61,8 +61,8 @@ person has those results.
 
 - Creates can wait in the gateway's admission queue when the pool is full. Raise the SDK's create `timeout` (0.x
   defaults to 60 s); 2.x shows the sandbox as `queued` until it starts.
-- `cpu` is a floor of pinned cores, not a quota, and the memory limit is polled (README, "Semantics compared with a
-  hosted sandbox"): a timing-sensitive grade that differs is reported, not tuned away.
+- `cpu` is a floor of pinned cores, not a quota, and the memory limit is polled
+  ([docs/semantics.md](../../docs/semantics.md)): a timing-sensitive grade that differs is reported, not tuned away.
 
 ### Without the Daytona SDK
 

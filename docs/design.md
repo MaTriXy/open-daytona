@@ -1,5 +1,11 @@
 # Design
 
+Agent RL needs hundreds to thousands of isolated Linux containers at once, each built from a task's Dockerfile, each
+running an agent's shell commands for minutes. On a shared HPC cluster you usually cannot run Docker, have no root,
+no subuid range and no cgroup delegated to you. open-daytona runs every sandbox under gVisor as an unprivileged user
+inside ordinary Slurm jobs, builds images from Dockerfiles itself, and puts one HTTP gateway in front of the whole
+pool.
+
 How each piece works and why. The measured figures come from running the pool on 48–96-core CPU nodes of an HPC
 cluster with no root access, no subuid range and no delegated cgroup.
 

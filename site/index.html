@@ -122,7 +122,7 @@ Docker</strong>, and serves them through the API that the official <code>daytona
   <figcaption>open-daytona's median command round trip is under half of Daytona's, and its median time to a ready
     sandbox under an eighth. Command times come from the run with CPU admission (at most one running sandbox per 0.8
     core, the rest queued), create times from the run that started all 1,536 sandboxes at once.
-    <a href="https://github.com/andylizf/open-daytona#results">Each run's setup</a></figcaption>
+    <a href="https://github.com/andylizf/open-daytona/blob/main/docs/results.md">Each run's setup</a></figcaption>
 </figure>
 
 <h2>Design</h2>
@@ -168,10 +168,11 @@ export DAYTONA_V2_API_URL=http://127.0.0.1:8790/api/v2 DAYTONA_API_KEY=$(cat ~/.
 sandbox = Daytona().v2.create("python:3.12-slim")
 print(sandbox.exec('python -c "print(6*7)"').stdout)
 sandbox.delete()</code></pre>
-<p>A pool on Slurm, the relay for a gateway outside the cluster, and the agent skills that deploy both are in the
-<a href="https://github.com/andylizf/open-daytona#running-a-pool-on-slurm">README</a>. Known gaps: no inbound ports,
+<p>A pool on Slurm and the relay for a gateway outside the cluster are in
+<a href="https://github.com/andylizf/open-daytona/blob/main/docs/slurm.md">docs/slurm.md</a>, and the agent skills that
+deploy both in the <a href="https://github.com/andylizf/open-daytona#getting-started">README</a>. Known gaps: no inbound ports,
 no Docker-in-Docker, no GPU sandboxes, and no CPU quota: a sandbox's <code>cpu</code> is a floor of pinned cores
-(<a href="https://github.com/andylizf/open-daytona#known-gaps">full list</a>).</p>
+(<a href="https://github.com/andylizf/open-daytona/blob/main/docs/known-gaps.md">full list</a>).</p>
 
 <h2 id="citation">Citation</h2>
 <pre><code>@software{li2026opendaytona,

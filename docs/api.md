@@ -23,7 +23,7 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
   directories 0775, the modes hosted sandbox images show for COPYed files.
 - `request_id` makes a create idempotent: a retried create returns the same sandbox, and a retry while it is queued
   waits on the same queue entry. The gateway keeps a retried create on the node it first went to.
-- Through the gateway, a create beyond the pool's CPU capacity waits in the admission queue (README, "Semantics")
+- Through the gateway, a create beyond the pool's CPU capacity waits in the admission queue ([semantics.md](semantics.md))
   and the request blocks meanwhile; after `queue_timeout_sec` (default the gateway's `--queue-timeout`, 3000 s) it
   returns 503 with `queue_timeout: true`. The create keeps its queue place for the gateway's `--queue-retry-grace`
   (120 s): a retry with the same `request_id` in that window resumes there instead of joining the back, and one nobody
