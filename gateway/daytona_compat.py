@@ -249,17 +249,21 @@ def _list(gw, query, toolbox_url):
         for d in o.get("sandboxes", []):
             if all((d.get("labels") or {}).get(k) == v for k, v in want.items()):
                 items.append(_dto(d, toolbox_url, state_of(d)))
-    for e in queued_entries(gw):  # creates still waiting for a slot are listed too, so a client can find them
+    for e in queued_entries(gw, out):  # creates still waiting for a slot are listed too, so a client can find them
         if all((e.spec.get("labels") or {}).get(k) == v for k, v in want.items()):
             items.append(_entry_dto(e, toolbox_url))
     return _ok({"items": items, "nextCursor": None})
 
 
-def queued_entries(gw):
+def queued_entries(gw, listed=()):
+    """Admission entries still queued or being created, less those whose sandbox is already in `listed` (a fanout's
+    answers): a create the node has finished but whose answer the gateway has not read yet is still "creating", and
+    listing it twice made a user one sandbox over the trial's per-user cap during a burst."""
     if not gw.adm.enabled:
         return []
+    seen = {(d.get("labels") or {}).get(QID_LABEL) for o in listed for d in o.get("sandboxes", [])}
     with gw.adm.cond:
-        return [e for e in gw.adm.entries.values() if e.state in ("queued", "creating")]
+        return [e for e in gw.adm.entries.values() if e.state in ("queued", "creating") and e.qid not in seen]
 
 
 def main_api(gw, method, parts, query, body, toolbox_url):

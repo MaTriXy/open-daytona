@@ -135,7 +135,7 @@ def _search(gw, query, toolbox_url, search):
     out, _ = gw.fanout("GET", "/v1/sandboxes")
     items = [_sandbox(d, toolbox_url) for o in out for d in o.get("sandboxes", [])
              if all((d.get("labels") or {}).get(k) == v for k, v in want.items())]
-    items += [_entry_sandbox(e, toolbox_url) for e in dc.queued_entries(gw)
+    items += [_entry_sandbox(e, toolbox_url) for e in dc.queued_entries(gw, out)
               if all((e.spec.get("labels") or {}).get(k) == v for k, v in want.items())]
     if search:  # GET /sandboxes/search answers a search page; GET /sandboxes a plain list
         return _ok({"sandboxes": items, "total": len(items), "total_relation": "eq", "next_cursor": None})
