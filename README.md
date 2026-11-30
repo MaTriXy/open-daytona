@@ -189,7 +189,7 @@ environment returned across runs. Usage: [replay/README.md](replay/README.md).
 | `examples/` | asyncio RL harness adapter |
 | `patches/`, `scripts/` | the gVisor patch the default runsc carries, and the script that builds that runsc |
 | `tests/` | single-node smoke test, Daytona SDK test, admission test |
-| `docs/` | quickstart, Slurm pool, results, semantics, known gaps, design, API, relay, Daytona compatibility; `docs/assets/` holds the README's figures and the script that draws them |
+| `docs/` | quickstart, Slurm pool, results, semantics, known gaps, design, API, relay, Daytona compatibility, public trial; `docs/assets/` holds the README's figures and the script that draws them |
 | [`AGENTS.md`](AGENTS.md), [`skills/`](skills/README.md) | instructions and skills for coding agents |
 | `site/` | the project page, deployed by `.github/workflows/pages.yml` |
 
