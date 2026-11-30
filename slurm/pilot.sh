@@ -76,7 +76,7 @@ cleanup() {
   for pid in $(pgrep -u "$(id -u)" -f -- "--root=$JOBD/" 2>/dev/null); do kill -9 "$pid" 2>/dev/null; done
   sleep 1
   # the traces first (bounded: Slurm kills the job ~30 s after TERM); a planned stop has already run copy_traces.sh
-  timeout 20 bash "$SBX_HOME"/slurm/copy_traces.sh "$JOB" 2>&1 | while read -r l; do log "$l"; done
+  timeout 20 bash "$SBX_HOME"/slurm/copy_traces.sh "$JOB" "" final 2>&1 | while read -r l; do log "$l"; done
   chmod -R u+rwX "$JOBD" 2>/dev/null; rm -rf "$JOBD"
   log "pilot exit done"
   exit 0
