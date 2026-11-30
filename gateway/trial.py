@@ -41,6 +41,8 @@ from gateway import image_key  # noqa: E402  (the inner gateway's image key, to 
 
 OWNER = "open-daytona.trial-owner"   # label: the GitHub user id that created the sandbox
 TRIAL = "open-daytona.trial"         # label: on every trial sandbox ("1"), what the kill switch deletes by
+CREATE = "open-daytona.trial-create"  # label: a token per create, so the caps count a create once whether the pool
+                                      # lists it yet or it is still in flight here
 RESERVED = "open-daytona."           # label prefix clients may not set (the inner layers use it too)
 SEG = re.compile(r"^[A-Za-z0-9._~-]{1,200}$")
 DEFAULTS = {
@@ -186,7 +188,7 @@ class Front:
             if cfg.get("inner_token_file") else ""
         self.redact = [re.compile(p, re.I) for p in cfg.get("redact") or ()]
         self.lock = threading.Lock()
-        self.inflight = collections.Counter()   # gh_id -> creates being forwarded now (counted against caps)
+        self.inflight = collections.defaultdict(set)   # gh_id -> CREATE tokens of creates being forwarded now
         self.buckets = {}                        # gh_id or ip -> [tokens, last]
         self.pending = {}                        # (sid, command id) -> (gh_id, started): commands still running
         self._health = (0, None)
@@ -360,6 +362,16 @@ def _env(v):
     if len(json.dumps(v)) > 64 << 10:
         raise Reject(400, "env is larger than 64 KiB")
     return v
+
+
+def count_sandboxes(items, inflight, uid):
+    """(the user's sandboxes, all trial sandboxes) for the caps: `items` the pool lists (made or queued), `inflight`
+    {gh_id: CREATE tokens} of creates still waiting on the pool's answer here. A create is in both from when the pool
+    has it until its answer is back, so each is counted once by its token; adding the two counts once refused a
+    user's second and third concurrent creates as over the cap of 3."""
+    listed = {((d.get("labels") or {}).get(CREATE) or d.get("id")): (d.get("labels") or {}).get(OWNER) for d in items}
+    mine = {t for t, o in listed.items() if o == str(uid)} | inflight.get(uid, set())
+    return len(mine), len(set(listed).union(*inflight.values()))
 
 
 def _owner_labels(labels, user):
@@ -848,9 +860,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         new_image = not F.cached(spec)
         need = (len(from_refs(spec["dockerfile"])) if spec.get("dockerfile") else 1) if new_image else 0
         with F.lock:  # the caps are checked and the create counted in flight under one lock
-            items = F.trial_sandboxes()
-            mine = sum(1 for d in items if (d.get("labels") or {}).get(OWNER) == str(uid)) + F.inflight[uid]
-            total = len(items) + sum(F.inflight.values())
+            mine, total = count_sandboxes(F.trial_sandboxes(), F.inflight, uid)
             if mine >= cfg["user_concurrent"]:
                 raise Reject(429, "concurrency limit: %d sandboxes at once per user; delete one first"
                              % cfg["user_concurrent"])
@@ -868,7 +878,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 F.db.bump(uid, "new_images", need)
                 for _ in range(need):
                     F.db.q("INSERT INTO pulls (t, gh_id, image) VALUES (?, ?, ?)", (now(), uid, shown))
-            F.inflight[uid] += 1
+            token = secrets.token_hex(12)
+            nb["labels"] = dict(nb.get("labels") or {}, **{CREATE: token})
+            F.inflight[uid].add(token)
             F.db.bump(uid, "creates")
         try:
             headers = {"Content-Type": "application/json"}
@@ -887,7 +899,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return st, ct, out, {}
         finally:
             with F.lock:
-                F.inflight[uid] -= 1
+                F.inflight[uid].discard(token)
+                if not F.inflight[uid]:
+                    del F.inflight[uid]
 
     def toolbox(self, v2, sid, rest, method, u, body, user, rec, fwd):
         F, cfg = FRONT, FRONT.cfg
