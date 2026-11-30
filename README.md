@@ -217,7 +217,7 @@ If you use open-daytona in your research, please cite it ([CITATION.cff](CITATIO
 ```bibtex
 @software{li2026opendaytona,
   author = {Li, Zhifei},
-  title  = {open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have},
+  title  = {open-daytona: High-Fidelity Agent Sandboxes on Any Hardware You Already Have},
   year   = {2026},
   url    = {https://github.com/andylizf/open-daytona}
 }

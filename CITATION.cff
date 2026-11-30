@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use open-daytona in your research, please cite it as below."
 type: software
-title: "open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have"
+title: "open-daytona: High-Fidelity Agent Sandboxes on Any Hardware You Already Have"
 abstract: >-
   A self-hosted sandbox pool for agent RL that runs on Slurm clusters with no root and no Docker: rootless gVisor
   sandboxes inside ordinary Slurm jobs, an image builder with a shared cache, a gateway with CPU admission, and
