@@ -1,0 +1,43 @@
+name: Bug report
+description: Something in the daemon, gateway, Slurm scripts or Daytona SDK layer does not work as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead. Paste error text as text.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The smallest set of commands or SDK calls that shows it.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: open-daytona commit
+      description: "`git rev-parse --short HEAD`"
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: >-
+        Architecture and distribution of the nodes, `bin/runsc --version` (patched default or `--upstream`), Python
+        version, Slurm version, and the `daytona` SDK version if the SDK is involved.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >-
+        The relevant lines of the gateway log, the daemon log (`--log`) or `logs/pilot-<job>.out`. Remove the token,
+        host names and paths you do not want public.
+      render: text

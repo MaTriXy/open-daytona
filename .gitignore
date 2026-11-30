@@ -10,3 +10,5 @@ __pycache__/
 *.pyc
 # built by scripts/build_runsc_patched.sh
 /dist/
+# assembled by .github/workflows/pages.yml
+/_site/

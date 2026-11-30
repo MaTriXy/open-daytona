@@ -1,0 +1,16 @@
+name: Feature or Daytona call request
+description: A Daytona SDK call, Dockerfile instruction or pool feature that open-daytona does not support yet.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The call or feature, and the harness or task that needs it. For a Daytona call, the SDK version and the call as your code makes it.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: What happens now
+      description: For example the HTTP 501 the gateway returns, or the Known gaps entry in the README.

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>open-daytona: Agent Sandboxes on Slurm</title>
+<meta name="description" content="Self-hosted sandboxes for agent RL on Slurm clusters: rootless gVisor, no Docker, no root, and the unmodified Daytona Python SDK as the client.">
+<link rel="canonical" href="https://zhifei.li/open-daytona/">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<meta name="color-scheme" content="light dark">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="open-daytona">
+<meta property="og:title" content="open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have">
+<meta property="og:description" content="Rootless gVisor sandboxes inside ordinary Slurm jobs, driven by the unmodified Daytona SDK. Over the same 1,536 recorded RL episodes, median command round trip 0.070 s against 0.156 s on Daytona's hosted service, timed from the same client machine.">
+<meta property="og:url" content="https://zhifei.li/open-daytona/">
+<meta property="og:image" content="https://zhifei.li/open-daytona/assets/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="open-daytona: agent sandboxes on the Slurm cluster you already have. Rootless gVisor, no Docker, no root, unmodified Daytona SDK.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have">
+<meta name="twitter:description" content="Rootless gVisor sandboxes inside ordinary Slurm jobs, driven by the unmodified Daytona SDK.">
+<meta name="twitter:image" content="https://zhifei.li/open-daytona/assets/social-preview.png">
+<style>
+:root {
+  --bg: #ffffff; --bg2: #f6f8fa; --text: #1f2328; --text2: #59636e; --border: #d1d9e0;
+  --accent: #2a78d6; --accent-ink: #1c5cab; --code-bg: #f6f8fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1117; --bg2: #151b23; --text: #e6edf3; --text2: #9198a1; --border: #30363d;
+    --accent: #3987e5; --accent-ink: #79b0f0; --code-bg: #151b23;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1117; --bg2: #151b23; --text: #e6edf3; --text2: #9198a1; --border: #30363d;
+  --accent: #3987e5; --accent-ink: #79b0f0; --code-bg: #151b23;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+}
+main { max-width: 980px; margin: 0 auto; padding: 48px 16px 64px; }
+a { color: var(--accent-ink); }
+img { max-width: 100%; height: auto; display: block; }
+code, pre { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 0.86em; }
+code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 5px; }
+pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px; padding: 16px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; font-size: 0.82rem; }
+header { text-align: center; }
+header .logo { width: 96px; margin: 0 auto 12px; }
+h1 { font-size: clamp(1.9rem, 5vw, 2.8rem); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.01em; }
+h2 { font-size: 1.5rem; margin: 56px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.pitch { font-size: 1.2rem; color: var(--text2); margin: 0 auto 10px; max-width: 46em; }
+.author { margin: 0 0 18px; }
+.links { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin: 0 0 16px; }
+.links a {
+  text-decoration: none; color: var(--text); border: 1px solid var(--border); background: var(--bg2);
+  padding: 7px 16px; border-radius: 999px; font-weight: 600; font-size: 0.95rem;
+}
+.links a.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.disclaimer { font-weight: 600; font-size: 0.95rem; margin: 0 0 32px; }
+figure { margin: 28px 0; }
+figcaption { color: var(--text2); font-size: 0.9rem; text-align: center; margin-top: 10px; }
+.stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin: 24px 0; }
+@media (max-width: 560px) { .stats { grid-template-columns: 1fr; } }
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+@media (max-width: 760px) { .scroll img { min-width: 720px; } }
+.stat { border: 1px solid var(--border); background: var(--bg2); border-radius: 12px; padding: 16px 18px; }
+.stat .v { font-size: 1.9rem; font-weight: 700; color: var(--accent); line-height: 1.2; font-variant-numeric: tabular-nums; }
+.stat .l { font-size: 0.95rem; }
+.stat .b { font-size: 0.85rem; color: var(--text2); }
+ol.design { padding-left: 1.3em; }
+ol.design li { margin-bottom: 12px; }
+.note { color: var(--text2); font-size: 0.92rem; }
+footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--text2); font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <img class="logo" src="assets/logo.svg" alt="open-daytona logo" width="96" height="96">
+  <h1>open-daytona</h1>
+  <p class="pitch">Agent sandboxes on the Slurm cluster you already have: rootless gVisor, no Docker, no root, and the
+    unmodified Daytona Python SDK as the client.</p>
+  <p class="author"><a href="https://github.com/andylizf">Zhifei Li</a> · Princeton University</p>
+  <nav class="links">
+    <a class="primary" href="https://github.com/andylizf/open-daytona">GitHub</a>
+    <a href="https://github.com/andylizf/open-daytona/blob/main/docs/design.md">Design</a>
+    <a href="https://github.com/andylizf/open-daytona/blob/main/docs/daytona-compat.md">Daytona SDK compatibility</a>
+    <a href="https://github.com/andylizf/open-daytona/blob/main/docs/api.md">HTTP API</a>
+    <a href="#citation">Cite</a>
+  </nav>
+  <p class="disclaimer">Not affiliated with or endorsed by Daytona Platforms, Inc. Daytona is a trademark of its owner.</p>
+</header>
+
+<figure>
+  <div class="scroll"><img src="assets/demo.svg" width="980" height="378" alt="Terminal recording: with DAYTONA_V2_API_URL pointing at an open-daytona gateway, the unmodified daytona 2.3.0 SDK creates a python:3.12-slim sandbox, runs uname and a Python one-liner in it (gVisor kernel, prints 42) and deletes it"></div>
+  <figcaption>The unmodified <code>daytona</code> 2.3.0 SDK against a gateway and one node in a Linux VM. Real recording, played back at its recorded speed.</figcaption>
+</figure>
+
+<p>open-daytona runs isolated Linux sandboxes for agent RL inside <strong>ordinary Slurm jobs, with no root and no
+Docker</strong>, and serves them through the API that the official <code>daytona</code> Python SDK speaks. The same
+1,536 recorded terminal-agent RL episodes were replayed on open-daytona and on Daytona's hosted service:</p>
+
+<div class="stats">
+  <div class="stat"><div class="v">0.070 s</div><div class="l">median command round trip</div><div class="b">Daytona: 0.156 s. With CPU admission (the default), timed from the same client machine</div></div>
+  <div class="stat"><div class="v">4.0 s</div><div class="l">median time to a ready sandbox</div><div class="b">Daytona: 32.1 s. All 1,536 sandboxes started at once</div></div>
+  <div class="stat"><div class="v">0</div><div class="l">episodes lost to an infrastructure error</div><div class="b">of 1,536, in both open-daytona runs</div></div>
+  <div class="stat"><div class="v">21/21 · 20/20</div><div class="l">checks of the repository's SDK test pass</div><div class="b">unmodified <code>daytona</code> 0.234.0 · 2.3.0</div></div>
+</div>
+
+<figure>
+  <picture>
+    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/results-dark-narrow.svg">
+    <source media="(max-width: 600px)" srcset="assets/results-light-narrow.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/results-dark.svg">
+    <img src="assets/results-light.svg" width="960" height="250" alt="Bar charts. Median command round trip: open-daytona 0.070 s, Daytona 0.156 s. Median time from create to a ready sandbox: open-daytona 4.0 s, Daytona 32.1 s.">
+  </picture>
+  <figcaption>open-daytona's median command round trip is under half of Daytona's, and its median time to a ready
+    sandbox under an eighth. Command times come from the run with CPU admission (at most one running sandbox per 0.8
+    core, the rest queued), create times from the run that started all 1,536 sandboxes at once.
+    <a href="https://github.com/andylizf/open-daytona#results">Each run's setup</a></figcaption>
+</figure>
+
+<h2>Design</h2>
+<ol class="design">
+  <li><strong>gVisor with no privileges.</strong> <a href="https://gvisor.dev">gVisor</a> is a kernel written in Go
+    that runs in user space and serves each sandbox's system calls. The node daemon re-executes itself under
+    <code>unshare -Ur</code>, so gVisor's runtime runs as root of a user namespace of its own. It needs no setuid
+    helper, and neither of the two things rootless Docker and Podman rely on an administrator for: a subuid range and a
+    delegated cgroup. The nodes need only unprivileged user namespaces enabled. Each sandbox gets its own network stack, a disk cap with ENOSPC inside it, and a memory limit that kills its
+    largest process with exit code 137 while the sandbox lives on.</li>
+  <li><strong>A pool made of Slurm jobs.</strong> Pilot jobs turn ordinary allocations into capacity. Dockerfiles are
+    built once per pool into a shared image cache, and one gateway places each create on the least-loaded node,
+    preferring one that has the image. The gateway runs sandboxes at 0.8 core each and queues further creates in FIFO
+    order, the density at which timing-sensitive tests and RL rewards matched Daytona.</li>
+  <li><strong>The Daytona SDK as the client.</strong> Both protocols of the official <code>daytona</code> Python SDK,
+    0.x (the line Harbor pins; Harbor itself was not run against open-daytona) and 2.x (what a plain <code>pip install daytona</code> gives), work unmodified,
+    alongside the pool's own HTTP API, a standard-library client and an asyncio adapter for RL harnesses.</li>
+</ol>
+
+<figure>
+  <div class="scroll"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+    <img src="assets/architecture-light.svg" width="960" height="470" alt="Architecture: RL rollout workers send HTTP requests to gateway.py, which serves the pool's own API and both Daytona protocols, admits sandboxes at 0.8 core each in FIFO order and places them by load and cached image. The gateway forwards to pilot jobs on a Slurm cluster, each running sbxd.py under unshare -Ur with several gVisor sandboxes, sharing one image cache.">
+  </picture></div>
+  <figcaption>Rollout workers call one gateway; each Slurm pilot job runs one node daemon and its gVisor sandboxes.</figcaption>
+</figure>
+
+<h2>Quickstart</h2>
+<p>One node, on Linux with unprivileged user namespaces enabled (<code>unshare -Ur true</code> works) and Python 3.9 or
+newer:</p>
+<pre><code>git clone https://github.com/andylizf/open-daytona.git &amp;&amp; cd open-daytona
+bash sbxd/install_runsc.sh
+mkdir -p ~/.config/open-daytona
+(umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' &gt; ~/.config/open-daytona/token)
+python3 -I sbxd/sbxd.py --bind 127.0.0.1 --port 8791 --job-dir ./tmp/job --images-dir ./tmp/images \
+    --runsc ./bin/runsc --token-file ~/.config/open-daytona/token --mem-gb 16 --log ./tmp/sbxd.log &amp;
+python3 -I gateway/gateway.py --port 8790 --backends 127.0.0.1:8791 &amp;</code></pre>
+<p>Then point the unmodified Daytona SDK at the gateway:</p>
+<pre><code>pip install daytona
+export DAYTONA_V2_API_URL=http://127.0.0.1:8790/api/v2 DAYTONA_API_KEY=$(cat ~/.config/open-daytona/token)</code></pre>
+<pre><code>from daytona import Daytona
+
+sandbox = Daytona().v2.create("python:3.12-slim")
+print(sandbox.exec('python -c "print(6*7)"').stdout)
+sandbox.delete()</code></pre>
+<p>A pool on Slurm, the relay for a gateway outside the cluster, and the agent skills that deploy both are in the
+<a href="https://github.com/andylizf/open-daytona#running-a-pool-on-slurm">README</a>. Known gaps: no inbound ports,
+no Docker-in-Docker, no GPU sandboxes, and no CPU quota: a sandbox's <code>cpu</code> is a floor of pinned cores
+(<a href="https://github.com/andylizf/open-daytona#known-gaps">full list</a>).</p>
+
+<h2 id="citation">Citation</h2>
+<pre><code>@software{li2026opendaytona,
+  author = {Li, Zhifei},
+  title  = {open-daytona: Agent Sandboxes on the Slurm Cluster You Already Have},
+  year   = {2026},
+  url    = {https://github.com/andylizf/open-daytona}
+}</code></pre>
+
+<footer>
+  open-daytona is released under the Apache 2.0 license. Not affiliated with or endorsed by Daytona Platforms, Inc.;
+  Daytona is a trademark of its owner.
+</footer>
+</main>
+</body>
+</html>
