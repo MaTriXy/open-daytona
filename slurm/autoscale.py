@@ -27,7 +27,8 @@ Cancels touch only pilots of this pool: entries of its registry and jobs this sc
 Assumes the gateway reaches the daemons directly (no relay): a replacement may reuse a retiring pilot's slot.
 
 env (flag): SBX_AS_GATEWAY (--gateway, http://127.0.0.1:8790), SBX_AS_BASELINE (2), SBX_AS_BASELINE_SHAPE (16:64),
-  SBX_AS_SHAPE (32:64: cores:GB of an elastic pilot), SBX_AS_TIME (1-00:00:00: its walltime), SBX_AS_PARTITIONS
+  SBX_AS_SHAPE (32:64: cores:GB of an elastic pilot), SBX_AS_TIME (1-00:00:00: its walltime, or part=time pairs
+  for partitions with different limits; keep each over RETIRE), SBX_AS_PARTITIONS
   (SBX_PARTITION: in order of preference), SBX_AS_CEILING (300), SBX_AS_UP (0.7), SBX_AS_DOWN (0.5), SBX_AS_IDLE_MIN
   (30), SBX_AS_PENDING_MAX_MIN (5), SBX_AS_COOLDOWN_MIN (10), SBX_AS_RETIRE_MIN (40), SBX_AS_INTERVAL (15),
   SBX_AS_YIELD_TO (regex on job names; empty: yield to nothing). Log: $SBX_LOGS/autoscale.jsonl. State (the jobs it
@@ -52,6 +53,14 @@ def usable(cores):
 
 def cap_of(cores, cps):
     return int(cores / cps + 1e-9)
+
+
+def walltime(spec, part):
+    """SBX_AS_TIME is one walltime, or part=time pairs ("main=1-00:00:00,short=1:00:00": a site may send long jobs
+    only to some partitions); a partition not named gets the unnamed entry, else the first."""
+    pairs = [x.split("=", 1) if "=" in x else ["", x] for x in spec.split(",") if x]
+    d = dict(pairs)
+    return d.get(part) or d.get("") or pairs[0][1]
 
 
 def decide(now, pilots, adm, cfg, yield_parts, fits, mem):
@@ -140,7 +149,7 @@ def decide(now, pilots, adm, cfg, yield_parts, fits, mem):
                 ec, em = shape(cfg.shape)
                 if part:
                     slot = min(s for s in range(B, 10 ** 6) if s not in used_slots)
-                    acts.append(("submit", slot, ec, em, part, cfg.time))
+                    acts.append(("submit", slot, ec, em, part, walltime(cfg.time, part)))
                 else:
                     acts.append(("note", "scale-up wanted (demand %d > %.2f x %d) but no partition has room for %d "
                                          "cores / %d GB" % (demand, cfg.up, cap_open, ec, em)))
@@ -338,7 +347,8 @@ class Scaler:
                                 "%d:%d:%d:%s:%s" % (slot, cores, mem_gb, part, wall)],
                                capture_output=True, text=True, timeout=120, env=env)
             job = r.stdout.strip().split(";")[0]
-            if r.returncode or not job.isdigit():
+            if r.returncode or not job.isdigit():   # e.g. no node there could ever run it: try the next partition
+                self.mem.setdefault("cooldown", {})[part] = time.time() + self.a.cooldown_min * 60
                 self.log("submit_failed", slot=slot, part=part, rc=r.returncode, err=r.stderr.strip()[-300:])
                 return
             self.state["submitted"][job] = {"slot": slot, "at": time.time(), "part": part, "cores": cores}

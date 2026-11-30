@@ -238,7 +238,9 @@ off the internet entirely, stop the cloudflared service; to free the cluster, `s
   for image builds), so 30 sandboxes, always up.
 - Up: when admitted plus queued sandboxes exceed 70% of the capacity of the pilots that take creates, one pilot of 32
   cores, 64 GB (28 usable cores, 35 sandboxes) is submitted, to the first listed partition with a node that has room
-  for it now; the next one only after it is ready. 30 + 8 x 35 = 310 reaches the ceiling of 300.
+  for it now; the next one only after it is ready. 30 + 8 x 35 = 310 reaches the ceiling of 300. Where a site sends
+  long jobs only to some partitions, `SBX_AS_TIME` takes a walltime per partition (`main=1-00:00:00,short=1:00:00`);
+  keep each above `SBX_AS_RETIRE_MIN`, since a pilot is drained that long before its walltime.
 - Yield: no pilot is submitted to a partition where a job matching `SBX_AS_YIELD_TO` is waiting, and that partition's
   nodes are excluded from a submit elsewhere. A pilot of the trial that waits in a queue is cancelled after 5 minutes
   or as soon as such a job waits in its partition, so the trial never holds a place ahead of the work it yields to.

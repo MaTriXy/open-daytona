@@ -69,6 +69,9 @@ check("main yielded and shared has no room: no submit, a note", kinds(acts) == [
 acts = decide(T0, base(), adm(30, queued=40), cfg(), set(), {"main": False, "shared": True}, {})
 check("main has no node with room: shared", acts[0][4] == "shared", acts)
 
+acts = decide(T0, base(), adm(30, queued=40), cfg(time="main=1-00:00:00,shared=1:00:00"), {"main"}, FITS, {})
+check("per-partition walltime: shared gets 1:00:00", acts == [("submit", 2, 32, 64, "shared", "1:00:00")], acts)
+
 p = base() + [pilot("102", 2, cores=32, state="PENDING", submit=T0 - 60)]
 acts = decide(T0, p, adm(30, queued=40), cfg(), set(), FITS, {})
 check("a pilot already queued: no second one (one at a time)", acts == [], acts)
