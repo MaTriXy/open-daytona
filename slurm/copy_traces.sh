@@ -8,6 +8,10 @@
 #   (the panic log and run output of each sandbox that died or panicked, kept past its deletion), and each cached
 #   image's meta.json, owners.json and build logs. Not kept: sandbox filesystems (upper/, bundle/), runsc state
 #   sockets, code and binaries. The daemon's own log is already on shared storage: $SBX_HOME/logs/sbxd-<job>.log.
+# If the tarball cannot be written to the destination (a full shared scratch makes tar fail and leaves an empty or
+# partial archive), it goes to SBX_TRACE_FALLBACK instead when that is set (a directory on another filesystem, such as
+# the home); tar's own message is printed either way. A file listed but deleted before tar reads it (a sandbox removed
+# meanwhile) is skipped, not fatal.
 # The exit trap's pack (third argument `final`) is named job-<job>-final-<host>-<ts>.tar.gz, and only after that tarball
 # is complete is job-<job>.final written beside it, holding its file name, so a scheduler collecting traces can tell the
 # final pack from a periodic one that landed late.
@@ -16,10 +20,10 @@ set -u
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 JOB=$1; DEST=${2:-$SBX_TRACE_DIR}; FINAL=${3:-}
 [ -n "$DEST" ] || DEST=$SBX_TRACE_DIR
+FALLBACK=$SBX_TRACE_FALLBACK
 BASE=$SBX_SCRATCH; JOBD=$BASE/job-$JOB
 [ -d "$JOBD" ] || { echo "traces: no $JOBD on $(hostname -s)" >&2; exit 1; }
-mkdir -p "$DEST" || exit 1
-out=$DEST/job-$JOB-${FINAL:+final-}$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
+stamp=${FINAL:+final-}$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ)
 list=$(mktemp)
 ( cd "$BASE" && {
     find "job-$JOB" -maxdepth 1 -type f ! -name runsc
@@ -28,12 +32,21 @@ list=$(mktemp)
     find images -mindepth 2 -maxdepth 2 -type f \( -name meta.json -o -name owners.json -o -name 'build.log' \) 2>/dev/null
     find images -maxdepth 1 -type f -name '*.log' 2>/dev/null
   } ) > "$list"
-tar -C "$BASE" -czf "$out.tmp" -T "$list" 2>/dev/null; rc=$?
-rm -f "$list"
-if [ -s "$out.tmp" ]; then
-  mv "$out.tmp" "$out"
-  [ -z "$FINAL" ] || { basename "$out" > "$DEST/job-$JOB.final.tmp" && mv "$DEST/job-$JOB.final.tmp" "$DEST/job-$JOB.final"; }
+pack() {  # pack <dest dir>: 0 with the tarball in $out, or 1 with the reason in $err
+  mkdir -p "$1" 2>/dev/null || { err="cannot create $1"; return 1; }
+  out=$1/job-$JOB-$stamp.tar.gz
+  err=$(tar -C "$BASE" --ignore-failed-read --warning=no-file-removed -czf "$out.tmp" -T "$list" 2>&1); rc=$?
+  if [ $rc -le 1 ] && [ -s "$out.tmp" ] && mv "$out.tmp" "$out" 2>/dev/null; then
+    [ -z "$FINAL" ] || { basename "$out" > "$1/job-$JOB.final.tmp" && mv "$1/job-$JOB.final.tmp" "$1/job-$JOB.final"; }
+    return 0
+  fi
+  rm -f "$out.tmp"; err="tar_rc=$rc ${err//$'\n'/ | }"; return 1
+}
+if pack "$DEST"; then
   echo "traces: $out ($(tar -tzf "$out" | wc -l) files, $(du -h "$out" | cut -f1)) tar_rc=$rc"
+elif e1=$err && [ -n "$FALLBACK" ] && pack "$FALLBACK"; then
+  echo "traces: $out ($(tar -tzf "$out" | wc -l) files, $(du -h "$out" | cut -f1)) tar_rc=$rc (fallback: $DEST failed: ${e1:0:300})"
 else
-  rm -f "$out.tmp"; echo "traces: nothing packed (tar_rc=$rc)" >&2; exit 1
+  echo "traces: nothing packed ($DEST: ${e1:0:300}${FALLBACK:+; $FALLBACK: ${err:0:300}})" >&2; rm -f "$list"; exit 1
 fi
+rm -f "$list"

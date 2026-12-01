@@ -53,9 +53,10 @@ IMAGE_FORMAT = 1  # must equal sbxd/sbxd.py IMAGE_FORMAT
 CONTEXT_UMASK = 0o002  # must equal sbxd/sbxd.py CONTEXT_UMASK
 
 
-def image_key(spec, arch="amd64", env_outside=False):
+def image_key(spec, arch="amd64", env_outside=False, extra=None):
     """Must equal sbxd/sbxd.py image_key (the gateway prefers nodes whose /v1/health lists the key); `arch` is the
-    node's image platform and `env_outside` its --clean-rootfs, both from its /v1/health."""
+    node's image platform, `env_outside` its --clean-rootfs and `extra` its --image-key-extra (image_key_extra), all
+    from its /v1/health."""
     key = {"image": spec.get("image") or "", "dockerfile": spec.get("dockerfile") or "",
            "build_context": spec.get("build_context") or {}, "format": IMAGE_FORMAT}
     if spec.get("build_context"):
@@ -64,6 +65,11 @@ def image_key(spec, arch="amd64", env_outside=False):
         key["arch"] = arch
     if env_outside:
         key["env_outside"] = True
+    for k, v in (extra or {}).items():  # as sbxd/sbxd.py apply_key_extra
+        if k != "with_context":
+            key[k] = v
+    if spec.get("build_context"):
+        key.update((extra or {}).get("with_context") or {})
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32]
 
 
@@ -304,9 +310,10 @@ class Gateway:
                 # a node that already holds the image wins while its load stays under 0.8
                 k, v = item
                 h = v["health"]
-                arch = (h.get("arch") or "amd64", bool(h.get("env_outside")))
+                arch = (h.get("arch") or "amd64", bool(h.get("env_outside")),
+                        json.dumps(h.get("image_key_extra") or {}, sort_keys=True))
                 if arch not in keys:
-                    keys[arch] = image_key(body, *arch)
+                    keys[arch] = image_key(body, arch[0], arch[1], h.get("image_key_extra"))
                 cached = keys[arch] in set(h.get("images") or ())
                 mem_load = 1.0 - h["free_bytes"] / max(1, h["mem_alloc_bytes"])
                 cpu_load = h.get("cpu_requested", 0) / max(1.0, h["n_cpus"] * CPU_OVERSUB)

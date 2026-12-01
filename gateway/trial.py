@@ -221,7 +221,8 @@ class Front:
             h = json.loads(data) if st == 200 else {"nodes": {}}
             self._health = (now(), h)
         for node in (h.get("nodes") or {}).values():
-            if image_key(spec, node.get("arch") or "amd64", bool(node.get("env_outside"))) in set(node.get("images") or ()):
+            if image_key(spec, node.get("arch") or "amd64", bool(node.get("env_outside")),
+                         node.get("image_key_extra")) in set(node.get("images") or ()):
                 return True
         return False
 

@@ -78,6 +78,9 @@ in different sandboxes never collide.
 ## Image builder
 
 The image key is a hash of the image reference, Dockerfile, build context and `IMAGE_FORMAT`.
+`--image-key-extra` (`SBX_IMAGE_KEY_EXTRA`) merges more fields into every key, `format` included, so a node can keep
+using a cache whose keys were made under another scheme for images built the same way; the gateway reads it from each
+node's `/v1/health` and computes the same keys.
 
 1. FROM is pulled by `builder.pull_image`, a small registry client: anonymous token, manifest index, the host
    platform's manifest, every blob checked against its digest, layers applied with whiteouts and opaque directories,

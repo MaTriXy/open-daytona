@@ -129,6 +129,21 @@ IMAGE_FORMAT = 1  # part of every image key: bump it to rebuild all images after
 # passed here only. Part of the image key, so images built with other modes are rebuilt.
 CONTEXT_UMASK = 0o002
 
+# --image-key-extra: fields merged into every image key (a JSON object; the fields under "with_context" only into the
+# keys of images with a build context). A field already in the key, such as "format", takes the given value. It lets a
+# node keep using an image cache whose keys were made with other fields (images built the same way under an older
+# key scheme) instead of rebuilding every image. The gateway reads it from /v1/health to compute the same keys.
+IMAGE_KEY_EXTRA = {}
+
+
+def apply_key_extra(key, extra, has_context):
+    """Merge `extra` (--image-key-extra) into the image key dict `key`, in place."""
+    for k, v in (extra or {}).items():
+        if k != "with_context":
+            key[k] = v
+    if has_context:
+        key.update((extra or {}).get("with_context") or {})
+
 
 def image_key(spec):
     key = {"image": spec.get("image") or "", "dockerfile": spec.get("dockerfile") or "",
@@ -139,6 +154,7 @@ def image_key(spec):
         key["arch"] = builder.ARCH
     if builder.ENV_OUTSIDE:  # --clean-rootfs images differ (no /.singularity.d); other keys stay as they were
         key["env_outside"] = True
+    apply_key_extra(key, IMAGE_KEY_EXTRA, bool(spec.get("build_context")))
     body = json.dumps(key, sort_keys=True)
     import hashlib
     return hashlib.sha256(body.encode()).hexdigest()[:32]
@@ -2319,7 +2335,11 @@ def route(method, parts, q, body):
         raise ApiError(404, "no such path")
     p = parts[1:]
     if p == ["health"] and method == "GET":
+        # set_id: --set-id, the group of pilots this daemon belongs to (null for none), for a gateway or scheduler
+        # that keeps a group's sandboxes on its own pilots; image_key_extra: --image-key-extra, so the gateway's
+        # image keys match this node's
         return dict(SRV.capacity(), node=SRV.node, job=SRV.job, key=SRV.key, time=now(), arch=builder.ARCH, env_outside=builder.ENV_OUTSIDE,
+                    set_id=SRV.a.set_id or None, image_key_extra=IMAGE_KEY_EXTRA or None,
                     images=sorted(k for k in os.listdir(SRV.images.root)
                                   if len(k) == 32 and os.path.exists(os.path.join(SRV.images.root, k, "meta.json"))))
     if p == ["prebuild"] and method == "POST":
@@ -2398,7 +2418,7 @@ SRV = None
 
 
 def main():
-    global SRV, LOG
+    global SRV, LOG, IMAGE_KEY_EXTRA
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--bind", default="127.0.0.1")
@@ -2464,6 +2484,11 @@ def main():
     ap.add_argument("--images-cap-gb", type=float, default=0,
                     help="size cap of this node's image cache: least recently used images no sandbox uses are "
                          "deleted past it when a new image arrives (0: only --min-free-gb applies)")
+    ap.add_argument("--image-key-extra", default=os.environ.get("SBX_IMAGE_KEY_EXTRA", ""),
+                    help="JSON object of fields merged into every image key (those under \"with_context\" only for "
+                         "images with a build context), to keep using a cache built under other key fields")
+    ap.add_argument("--set-id", default=os.environ.get("SBX_SET_ID", ""),
+                    help="name of the group of pilots this daemon belongs to, reported as set_id in /v1/health")
     ap.add_argument("--registry-mirror-first", action="store_true",
                     help="pull every Docker Hub image from the mirror first (SBX_REGISTRY_MIRROR, mirror.gcr.io), "
                          "not only digest-pinned ones")
@@ -2492,6 +2517,10 @@ def main():
     LOG = Log(a.log)
     builder.MIRROR_FIRST = a.registry_mirror_first
     builder.ENV_OUTSIDE = a.clean_rootfs
+    if a.image_key_extra:
+        IMAGE_KEY_EXTRA = json.loads(a.image_key_extra)
+        if not isinstance(IMAGE_KEY_EXTRA, dict):
+            raise SystemExit("--image-key-extra must be a JSON object")
     if a.dockerhub_auth_file:
         builder.DOCKERHUB_AUTH = open(os.path.expanduser(a.dockerhub_auth_file)).read().strip()
     SRV = Server(a)
