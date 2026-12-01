@@ -93,6 +93,13 @@ of Harbor's Docker-in-Docker compose mode, which refuses GPUs. `--ek gpu_types=H
 Harbor's Daytona environment imports, so that environment reports the extra as missing: install `daytona<1` beside it
 (tested: 0.234.0).
 
+Measured in December 2026 with Harbor 0.25.0, `daytona` 0.234.0 and this environment, on one H200 node of a Slurm
+cluster (no internet on the node: images from the shared cache), with a sbxd and a gateway inside one allocation: an
+ML-research benchmark task asking for 1 GPU, 8 CPUs, 32 GB and a separate verifier built from `tests/Dockerfile` on a
+26 GB evaluation image ran end to end with Harbor's oracle agent. The agent sandbox took 12 s to create, the verifier
+image built on the node from its cached base, and the GPU evaluation inside the verifier sandbox finished in 37 min
+with a reward and no trial error, twice: with gVisor release-20261123.2 and with the runsc `install_runsc.sh` installs.
+
 ## Harbor on Terminal-Bench 2.0
 
 In November 2026, unmodified Harbor 0.27.0 (commit `cf4bd004`, with `daytona` 0.210.0 from its lock file) ran the
