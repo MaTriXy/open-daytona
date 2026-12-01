@@ -271,7 +271,9 @@ def _registry_session(registry, repo):
         try:
             return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
-            if e.code != 401 or "Authorization" in headers:
+            # 401: no token yet, or the one we hold expired (Docker Hub's last 300 s, and a multi-GB image takes
+            # longer than that to pull): get a new one and retry once
+            if e.code != 401:
                 raise
             params = dict(re.findall(r'(\w+)="([^"]*)"', e.headers.get("WWW-Authenticate", "")))
             q = "service=%s&scope=%s" % (params.get("service", ""), params.get("scope", "repository:%s:pull" % repo))
