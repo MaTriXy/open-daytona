@@ -3,10 +3,12 @@
 # (default: the repository root).
 #
 # By default on x86_64, runsc comes from this repository's GitHub release: gVisor at release-20261123.0-62 (the first
-# commit whose nvproxy supports NVIDIA driver 615.71.10, so GPU sandboxes run on such nodes) plus two patches,
+# commit whose nvproxy supports NVIDIA driver 615.71.10, so GPU sandboxes run on such nodes) plus three patches:
 # the devpts fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal
-# can raise no SIGINT; docs/known-gaps.md) and patches/cow-break-page-granular.patch (without it, forked workers hold
-# several times the memory they hold under Linux; docs/design.md, "Memory"). scripts/build_runsc_patched.sh rebuilds it
+# can raise no SIGINT; docs/known-gaps.md), patches/cow-break-page-granular.patch (without it, forked workers hold
+# several times the memory they hold under Linux) and patches/recycle-small-waste.patch (without it, a program that
+# maps and unmaps a few pages in a loop gets them decommitted and faulted in again every time; docs/design.md,
+# "Memory", for both). scripts/build_runsc_patched.sh rebuilds it
 # byte for byte; the tarball's sha256 is pinned below and every file in it is checked against the FILES.sha256 it
 # carries. --upstream (or SBX_RUNSC_UPSTREAM=1) installs gVisor's own release from its bucket instead, checked against
 # its sha512 file. There is no patched aarch64 build (see scripts/build_runsc_patched.sh), so aarch64 always gets
@@ -32,9 +34,9 @@ case "$ARCH" in
     fi ;;
   *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1 ;;
 esac
-LABEL=release-20261123.0-62-devpts-isig1-cow1
-PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261123.0-62-devpts-isig1-cow1/runsc-$LABEL-amd64.tar.gz
-PATCHED_SHA256=f58095bb78c3e640e2b1cb0f35e1d4736d5d18aece0487b563609e4180f55393
+LABEL=release-20261123.0-62-devpts-isig1-cow1-recyc1
+PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261123.0-62-devpts-isig1-cow1-recyc1/runsc-$LABEL-amd64.tar.gz
+PATCHED_SHA256=22d0af36c4cc8c039619f2fe4334d415f57d2652eca7629aa67ae420e83744f2
 if [ "$ARCH" = x86_64 ]; then
   BUSYBOX_URL=${BUSYBOX_URL:-https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox}
   BUSYBOX_SHA256=${BUSYBOX_SHA256:-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}

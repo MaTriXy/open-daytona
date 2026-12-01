@@ -1,0 +1,310 @@
+diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
+--- a/pkg/sentry/pgalloc/pgalloc.go
++++ b/pkg/sentry/pgalloc/pgalloc.go
+@@ -51,6 +51,24 @@ func pagesPerHugePage() uint64 {
+ 	return uint64(hostarch.HugePageSize >> hostarch.PageShift)
+ }
+ 
++// smallWasteKeep is how many bytes of waste in small-page chunks the releaser
++// leaves in place for recycling, and recycleUncommittedMax is the largest
++// uncommitted allocation that may recycle them.
++//
++// Without them, a program that maps a few pages, touches them and unmaps them
++// in a loop (CPython does it for its frame stack chunks, glibc for blocks
++// above its mmap threshold) gets fresh pages every time: the munmap wakes the
++// releaser, which decommits the pages (fallocate(PUNCH_HOLE)), and the next
++// mmap's first touches fault zero-filled pages in on the host one by one,
++// since uncommitted allocations never recycled waste. Recycled pages are
++// zeroed here instead, and stay committed, so the touches do not fault on the
++// host. The memory kept is bounded by smallWasteKeep per MemoryFile, and it
++// was committed already when it became waste.
++const (
++	smallWasteKeep        = 4 << 20
++	recycleUncommittedMax = 256 << 10
++)
++
+ // MemoryFile is a memmap.File whose pages may be allocated to arbitrary
+ // users.
+ type MemoryFile struct {
+@@ -122,6 +140,15 @@ type MemoryFile struct {
+ 	// haveWaste is protected by mu.
+ 	haveWaste bool
+ 
++	// smallWaste is the number of bytes of waste in small-page chunks, which
++	// the releaser leaves unreleased up to smallWasteKeep so that small
++	// allocations can recycle them (see smallWasteKeep). releaseAllWaste is
++	// true while SaveTo waits for every waste page to be released.
++	//
++	// smallWaste and releaseAllWaste are protected by mu.
++	smallWaste      uint64
++	releaseAllWaste bool
++
+ 	// releaseCond is signaled (with mu locked) when haveWaste or destroyed
+ 	// transitions from false to true.
+ 	releaseCond sync.Cond
+@@ -637,7 +664,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange,
+ 	}
+ 
+ 	var dsts safemem.BlockSeq
+-	if alloc.willCommit {
++	if alloc.willCommit || alloc.recycled {
+ 		needHugeTouch := false
+ 		if alloc.recycled {
+ 			// We will need writable page table entries in our address space to
+@@ -760,14 +787,19 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+ 
+-	if alloc.willCommit {
++	if alloc.willCommit || (!alloc.huge && alloc.length <= recycleUncommittedMax) {
+ 		// Try to recycle waste pages, since this avoids the overhead of
+-		// decommitting and then committing them again.
++		// decommitting and then committing them again. Small uncommitted
++		// allocations recycle too (see smallWasteKeep); Allocate zeroes the
++		// recycled pages, which commits them.
+ 		var uwgap unwasteGapIterator
+ 		uwgap, fr = findRecyclable(unwaste, alloc)
+ 		if uwgap.Ok() {
+ 			alloc.recycled = true
+ 			unwaste.Insert(uwgap, fr, unwasteInfo{})
++			if !alloc.huge {
++				f.subSmallWasteLocked(fr.Length())
++			}
+ 			// Update reference count for these pages from 0 to 1.
+ 			unfree.MutateFullRange(fr, func(ufseg unfreeIterator) bool {
+ 				uf := ufseg.ValuePtr()
+@@ -1310,6 +1342,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+ 	defer f.mu.Unlock()
+ 
+ 	haveWaste := false
++	haveHugeWaste := false
+ 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+ 		unwaste := &f.unwasteSmall
+ 		unfree := &f.unfreeSmall
+@@ -1328,6 +1361,11 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+ 				wasteFR := ufseg.Range()
+ 				unwaste.RemoveFullRange(wasteFR)
+ 				haveWaste = true
++				if chunk.huge {
++					haveHugeWaste = true
++				} else {
++					f.smallWaste += wasteFR.Length()
++				}
+ 				// Reclassify waste memory as System until it's recycled or
+ 				// released.
+ 				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
+@@ -1351,12 +1389,25 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+ 
+ 	// Wake the releaser if we marked any pages as waste. Leave this until just
+ 	// before unlocking f.mu.
+-	if haveWaste && !f.haveWaste {
++	if haveWaste && !f.haveWaste && (haveHugeWaste || f.smallWaste > smallWasteKeep) {
+ 		f.haveWaste = true
+ 		f.releaseCond.Signal()
+ 	}
+ }
+ 
++// subSmallWasteLocked accounts for n bytes of small waste that were recycled
++// or released.
++//
++// Preconditions: f.mu must be locked.
++func (f *MemoryFile) subSmallWasteLocked(n uint64) {
++	if n > f.smallWaste {
++		// Only after a restore, whose waste was not counted (see
++		// importMetadataProto).
++		n = f.smallWaste
++	}
++	f.smallWaste -= n
++}
++
+ // releaserMain implements the releaser goroutine.
+ func (f *MemoryFile) releaserMain() {
+ 	f.mu.Lock()
+@@ -1393,6 +1444,15 @@ MainLoop:
+ 		for i, unwaste := range []*unwasteSet{&f.unwasteSmall, &f.unwasteHuge} {
+ 			if uwgap := unwaste.LastLargeEnoughGap(1); uwgap.Ok() {
+ 				fr := uwgap.Range()
++				if i == 0 && !f.releaseAllWaste {
++					// Leave up to smallWasteKeep for recycling.
++					if f.smallWaste <= smallWasteKeep {
++						continue
++					}
++					if excess := hostarch.MustPageRoundUp(f.smallWaste - smallWasteKeep); fr.Length() > excess {
++						fr.Start = fr.End - excess
++					}
++				}
+ 				// Linux serializes fallocate()s on shmem files, so limit the amount we
+ 				// release at once to avoid starving Decommit().
+ 				const maxReleasingBytes = 128 << 20 // 128 MB
+@@ -1400,6 +1460,9 @@ MainLoop:
+ 					fr.Start = fr.End - maxReleasingBytes
+ 				}
+ 				unwaste.Insert(uwgap, fr, unwasteInfo{})
++				if i == 0 {
++					f.subSmallWasteLocked(fr.Length())
++				}
+ 				f.releaseLocked(fr, i == 1)
+ 				continue MainLoop
+ 			}
+diff --git a/pkg/sentry/pgalloc/recycle_keep_test.go b/pkg/sentry/pgalloc/recycle_keep_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/sentry/pgalloc/recycle_keep_test.go
+@@ -0,0 +1,44 @@
++package pgalloc
++
++import (
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/usage"
++)
++
++// The releaser keeps at most smallWasteKeep bytes of small waste, and
++// releases everything beyond it.
++func TestReleaserKeepsBoundedSmallWaste(t *testing.T) {
++	f := newRecycleTestFile(t)
++	opts := AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted}
++	const n, count = 16 << 10, 1024 // 16 MiB in all, 4 times smallWasteKeep
++	var frs []uint64
++	for i := 0; i < count; i++ {
++		fr, err := f.Allocate(n, opts)
++		if err != nil {
++			t.Fatalf("Allocate: %v", err)
++		}
++		f.forEachMappingSlice(fr, func(bs []byte) { bs[0] = 1 })
++		frs = append(frs, fr.Start)
++	}
++	for _, s := range frs {
++		f.DecRef(memmap.FileRange{Start: s, End: s + n})
++	}
++	settle(t, f)
++	f.mu.Lock()
++	kept := f.smallWaste
++	var gaps uint64
++	for g := f.unwasteSmall.FirstGap(); g.Ok(); g = g.NextGap() {
++		if r := g.Range(); r.End <= uint64(len(f.chunksLoad()))*chunkSize {
++			gaps += r.Length()
++		}
++	}
++	f.mu.Unlock()
++	if kept > smallWasteKeep || kept == 0 {
++		t.Errorf("small waste kept: %d bytes, want 0 < kept <= %d", kept, smallWasteKeep)
++	}
++	if gaps != kept {
++		t.Errorf("waste ranges hold %d bytes, the counter says %d", gaps, kept)
++	}
++}
+diff --git a/pkg/sentry/pgalloc/recycle_test.go b/pkg/sentry/pgalloc/recycle_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/sentry/pgalloc/recycle_test.go
+@@ -0,0 +1,80 @@
++package pgalloc
++
++import (
++	"os"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/memutil"
++	"gvisor.dev/gvisor/pkg/sentry/usage"
++)
++
++func newRecycleTestFile(t *testing.T) *MemoryFile {
++	t.Helper()
++	fd, err := memutil.CreateMemFD("pgalloc-recycle-test", 0)
++	if err != nil {
++		t.Fatalf("CreateMemFD: %v", err)
++	}
++	f, err := NewMemoryFile(os.NewFile(uintptr(fd), "pgalloc-recycle-test"), MemoryFileOpts{})
++	if err != nil {
++		t.Fatalf("NewMemoryFile: %v", err)
++	}
++	t.Cleanup(f.Destroy)
++	return f
++}
++
++// settle waits until the releaser has nothing left to do.
++func settle(t *testing.T, f *MemoryFile) {
++	t.Helper()
++	for i := 0; i < 500; i++ {
++		f.mu.Lock()
++		busy := f.haveWaste
++		f.mu.Unlock()
++		if !busy {
++			return
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	t.Fatalf("releaser still busy after 5 s")
++}
++
++// A small uncommitted allocation made after a small one was freed gets the
++// freed pages back, zeroed and still committed: they were neither decommitted
++// nor handed out with their old contents.
++func TestSmallUncommittedAllocationRecyclesWaste(t *testing.T) {
++	f := newRecycleTestFile(t)
++	opts := AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted}
++	const n = 16 << 10
++	fr1, err := f.Allocate(n, opts)
++	if err != nil {
++		t.Fatalf("Allocate: %v", err)
++	}
++	f.forEachMappingSlice(fr1, func(bs []byte) {
++		for i := range bs {
++			bs[i] = 0xa5
++		}
++	})
++	before, _ := f.TotalUsage()
++	f.DecRef(fr1)
++	time.Sleep(200 * time.Millisecond) // the releaser would have decommitted the pages by now
++	settle(t, f)
++	fr2, err := f.Allocate(n, opts)
++	if err != nil {
++		t.Fatalf("Allocate: %v", err)
++	}
++	defer f.DecRef(fr2)
++	if fr2 != fr1 {
++		t.Errorf("second allocation got %v, want the freed %v recycled", fr2, fr1)
++	}
++	after, _ := f.TotalUsage()
++	if after < before {
++		t.Errorf("file usage fell from %d to %d bytes: the freed pages were decommitted", before, after)
++	}
++	f.forEachMappingSlice(fr2, func(bs []byte) {
++		for i, b := range bs {
++			if b != 0 {
++				t.Fatalf("recycled byte %d is %#x, want 0", i, b)
++			}
++		}
++	})
++}
+diff --git a/pkg/sentry/pgalloc/save_restore.go b/pkg/sentry/pgalloc/save_restore.go
+--- a/pkg/sentry/pgalloc/save_restore.go
++++ b/pkg/sentry/pgalloc/save_restore.go
+@@ -192,14 +192,23 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+ 		return fmt.Errorf("previous async page loading failed: %w", err)
+ 	}
+ 
+-	// Wait for memory release.
++	// Wait for memory release, including the small waste the releaser
++	// otherwise keeps for recycling.
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
++	if f.smallWaste != 0 {
++		f.releaseAllWaste = true
++		if !f.haveWaste {
++			f.haveWaste = true
++			f.releaseCond.Signal()
++		}
++	}
+ 	for f.haveWaste {
+ 		f.mu.Unlock()
+ 		runtime.Gosched()
+ 		f.mu.Lock()
+ 	}
++	f.releaseAllWaste = false
+ 
+ 	// Ensure that there are no pending evictions.
+ 	if len(f.evictable) != 0 {
