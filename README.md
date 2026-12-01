@@ -67,7 +67,7 @@ that ask for GPUs ([design.md](docs/design.md#gpus)), through three designs:
    has the image. The gateway runs sandboxes at 0.8 core each and queues further creates in FIFO order, the
    density at which timing-sensitive tests and RL rewards matched Daytona.
 3. **The Daytona SDK as the client.** Both protocols of the official `daytona` Python SDK, 0.x (the line Harbor pins;
-   unmodified Harbor passed 74 of Terminal-Bench 2.0's 89 tasks through it with the oracle agent, see [daytona-compat.md](docs/daytona-compat.md#harbor-on-terminal-bench-20)) and 2.x (what a plain `pip install daytona` gives), work unmodified, alongside the pool's own `/v1` API, a
+   unmodified Harbor passed 78 of Terminal-Bench 2.0's 89 tasks through it with the oracle agent, see [daytona-compat.md](docs/daytona-compat.md#harbor-on-terminal-bench-20)) and 2.x (what a plain `pip install daytona` gives), work unmodified, alongside the pool's own `/v1` API, a
    standard-library client and an asyncio adapter for RL harnesses.
 
 ### Overview

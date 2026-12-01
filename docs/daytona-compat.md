@@ -102,17 +102,19 @@ with a reward and no trial error, twice: with gVisor release-20261123.2 and with
 
 ## Harbor on Terminal-Bench 2.0
 
-In November 2026, unmodified Harbor 0.27.0 (commit `cf4bd004`, with `daytona` 0.210.0 from its lock file) ran the
-89 tasks of Terminal-Bench 2.0 through the 0.x layer, 24 trials at a time, configured only with `DAYTONA_API_URL`
-and `DAYTONA_API_KEY`. The agent was Harbor's oracle agent, which runs each task's reference solution. 74 of the 89
-passed. The gateway was this repository's at `430aae7`. The node daemons were an earlier deployment of the daemon
-that `sbxd/sbxd.py` was split from, with the same `/v1` API but without stop and start; Harbor calls stop only when a
-delete is refused, and did not call it here. A rerun with this repository's daemons is pending.
+On 2026-12-01, unmodified Harbor 0.27.0 at commit `cf4bd004`, with `daytona` 0.210.0 from its lock file, ran the
+89 tasks of Terminal-Bench 2.0 through the 0.x layer, configured only with `DAYTONA_API_URL` and
+`DAYTONA_API_KEY`. The agent was Harbor's oracle agent, which runs each task's reference solution. The gateway and
+the node daemons were this repository's at `281d8bb`, and the runsc was the one `install_runsc.sh` installed at that
+commit, `release-20261123.0-62-devpts-isig1-cow1`, which does not reuse freed small pages. 88 tasks
+ran as one job, 24 trials at a time, on two 24-core pilots. compile-compcert, which can take up to its 2400 s agent
+timeout, ran at the same time as a job of its own, with its own pilot and gateway.
 
-That gateway did not yet answer `refresh_activity()`: Harbor's keepalive got 501 on every call, logged it at debug
-level and carried on. The reruns below used `a439704`, which answers it, and their trial logs show no 501.
+78 of the 89 passed: 77 of the 88, and compile-compcert. No trial log reports a call that open-daytona does not
+support, and `tests/daytona_sdk_test.py` passed 22 of 22 with the same SDK, stop and start included. An earlier run
+in November 2026, with the gateway at `430aae7` and an earlier deployment of the node daemon, passed 74.
 
-The 15 tasks that did not pass:
+The 11 tasks that did not pass:
 
 - 5 are the five that [results.md](results.md) lists as also failing on Daytona: build-cython-ext,
   mcmc-sampling-stan, protein-assembly, qemu-alpine-ssh, qemu-startup.
@@ -120,65 +122,53 @@ The 15 tasks that did not pass:
   rstan-to-pystan, whose reference solutions pin versions of `dpkg-dev` and `curl`, and make-doom-for-mips, whose
   image carries outdated package lists. They would fail on any backend today; that is inferred and was not checked on
   Daytona.
-- 6 trace to the pool, open-daytona or the machines it ran on, rather than to the task. Each was measured
-  afterwards on the pool's nodes (Xeon Gold 5320 and 5220R, 2.2 GHz), natively and in a sandbox on the same node:
-  - count-dataset-tokens: its 24 forked tokenizer workers were killed at the task's 2 GB limit. Upstream gVisor
-    copies 2 MiB on every copy-on-write break; the reference solution held 4,423 MB under it, 897 MB natively. The
-    default runsc now copies only the written pages and the same run holds 830 MB
-    ([design](design.md#memory)).
-  - caffe-cifar-10: the task downloads CIFAR-10 (170 MB) from a server that sends about 100 to 160 KB/s per
-    connection to any client: 130 and 161 KB/s natively on a pool node and 136 and 158 KB/s in a sandbox on the same
-    node, and about 105 KB/s from other machines. At that rate the download takes 18 to 28 minutes, and with the
-    build before it the run outlasts the 1200 s agent timeout. The task fails wherever that server is this slow;
-    open-daytona does not set the rate. On hosted Daytona it failed the same way (below): the agent timed out with
-    the download at 47%, arriving at 93 to 109 KB/s.
-  - query-optimize: the verifier runs the task's unoptimized query once, besides about 14 runs of the 5 s golden
-    query and its own setup, all within 900 s. On a pool node that query took 632 s natively and 823 s in a
-    sandbox; the golden query took 4.85 s in both. Most of the time is the query on a 2.2 GHz core (458 s on a
-    recent laptop CPU), and gVisor adds about 30% to it, which carries the verifier past 900 s. On hosted Daytona
-    the whole verifier took 535 s and the golden query 0.86 s. The added time is in the query's many small reads of
-    its database (a 4 KiB `pread` cost 5.7 to 6.8 µs in a sandbox against 2.2 µs natively, a system call 3.5 µs
-    against 0.12 µs), and no runsc option tried here shortened it: on a fixed slice of the query (54 s natively and 80 s in a
-    sandbox on one node, 61 s and 79 s on another), a memory-backed overlay changed nothing (77.6 against 78.7 s),
-    `--platform kvm` was 5 to 6% slower (83.9 and 84.8 against 79.9 s),
-    `--directfs=false` could not start a rootless sandbox and `--file-access=shared` is refused with an overlay root
-    ([design](design.md#platform)). The pool's Slurm partitions define no node features, so pilots cannot be steered
-    to faster CPUs short of naming nodes.
-  - schemelike-metacircular-eval: the test runs each case with a 60 s limit, and one case runs a program through
-    two layers of the metacircular evaluator. With the image's own CPython it took 21 s natively and 43 to 47 s in a
-    sandbox. CPython 3.13 maps and unmaps its 16 KiB frame-stack chunk 529,000 times in that run (with 680,890 page
-    faults), each far costlier under gVisor ([known gaps](known-gaps.md#memory-mapping-churn-and-system-calls)).
-    Under 24 trials at a time one run passed 60 s. Hosted Daytona ran its two slowest cases in 19.5 and 23.6 s. The
-    default runsc now reuses freed small pages instead of decommitting them, which brought the case from 44.7 and
-    45.6 s to 36.7 and 40.3 s on an idle Xeon Gold 5320 node (15.5 s natively), and to 26.0 s with `--platform kvm`
-    ([design](design.md#memory)).
-  - portfolio-optimization: the test requires its C path to be 1.2x faster than a pure-Python loop; the C path
-    converts a 5000 x 5000 Python list to an array. In one idle sandbox the ratio was 1.58;
-    with 12 sandboxes running it at once on a 24-core pilot, the C path slowed from 4.4 s to up to 7.0 s while the
-    loop stayed near 7.2 s, and in one round 2 of 12 fell under 1.2
-    ([known gaps](known-gaps.md#cpu-is-limited-by-core-pinning)). It passed in a rerun at 6 trials at a time.
-  - pytorch-model-recovery: pulling its image from Docker Hub failed with a broken pipe on two nodes, and each
-    daemon kept the failure for 10 minutes. It passed in a rerun. The pull now retries a network failure from the
-    same source before giving up ([design](design.md#image-builder)).
-- compile-compcert has no result: the way the test run was scheduled cut off every attempt before the task could
-  finish, and it can take up to its 2400 s agent timeout.
+- caffe-cifar-10 fails on hosted Daytona too. The task downloads the 170 MB CIFAR-10 archive from a server that sends about
+  100 to 160 KB/s per connection to any client: 130 and 161 KB/s natively on a pool node, 136 and 158 KB/s in a
+  sandbox on the same node, and about 105 KB/s from other machines. At that rate the download takes 18 to 28
+  minutes, and with the build before it the run outlasts the 1200 s agent timeout. On hosted Daytona the agent timed
+  out the same way, with the download at 47%, arriving at 93 to 109 KB/s. open-daytona does not set the rate.
+- query-optimize passes on hosted Daytona and fails here, on the verifier's 900 s timeout: a real gap
+  ([known gaps](known-gaps.md#memory-mapping-churn-and-system-calls)). The verifier runs the task's unoptimized query
+  once, besides about 14 runs of the 5 s golden query and its own setup. On a pool node (Xeon Gold 5320, 2.2 GHz)
+  that query took 632 s natively and 823 s in a sandbox; the golden query took 4.85 s in both. On hosted Daytona the
+  whole verifier took 535 s and the golden query 0.86 s. Most of the time is the query on a 2.2 GHz core, which took 458 s on
+  a recent laptop CPU, and the sandbox adds about 30% to it, in the query's many small reads of its SQLite database:
+  a 4 KiB `pread` cost 5.7 to 6.8 µs in a sandbox against 2.2 µs natively, a system call 3.5 µs against 0.12 µs. No
+  runsc option tried here shortened it: on a fixed slice of the query (54 s natively and 80 s in a sandbox on one
+  node, 61 s and 79 s on another), a memory-backed overlay changed nothing (77.6 against 78.7 s), `--platform kvm`
+  was 5 to 6% slower (83.9 and 84.8 against 79.9 s), `--directfs=false` could not start a rootless sandbox and
+  `--file-access=shared` is refused with an overlay root ([design](design.md#platform)). The pool's Slurm
+  partitions define no node features, so pilots cannot be steered to faster CPUs short of naming nodes.
+- schemelike-metacircular-eval passes on hosted Daytona and here depends on load. The test runs each case with a
+  60 s limit, and one case runs a program through two layers of the metacircular evaluator. Under 24 trials at a
+  time, 62 of the 63 cases passed and that case ran past 60 s. In a low-concurrency run on the same stack, with only this task
+  and portfolio-optimization running, one trial each, on a 12-core pilot, it passed 63 of 63. Hosted Daytona ran its two slowest cases in 19.5 and 23.6 s. CPython 3.13
+  maps and unmaps its 16 KiB frame-stack chunk 529,000 times in the two-layer case, each far costlier under gVisor
+  ([known gaps](known-gaps.md#memory-mapping-churn-and-system-calls)). The current default runsc reuses freed small
+  pages instead of decommitting them, which brought the case from 44.7 and 45.6 s to 36.7 and 40.3 s on an idle
+  Xeon Gold 5320 node, against 15.5 s natively, and to 26.0 s with `--platform kvm` ([design](design.md#memory)). Under
+  load it can still run past 60 s, as the table below shows.
 
-Hosted Daytona, with the same Harbor and SDK and the oracle agent, ran three of those six on 2026-12-01, 3 trials at
-a time: caffe-cifar-10 failed (agent timeout at 1200 s, the download at 47%), query-optimize passed (verifier 535 s)
-and schemelike-metacircular-eval passed (verifier 116 s).
+portfolio-optimization passed in this run, but its test requires its C path to be 1.2x faster than a pure-Python
+loop, two timings on shared cores; in a load test with 12 sandboxes running it at once on a 24-core pilot, 2 of 12
+fell under 1.2 ([known gaps](known-gaps.md#cpu-is-limited-by-core-pinning)).
 
-The same three ran again that day on pilots with the runsc that reuses freed small pages, 2 trials each, 6 at a time
-on one 24-core pilot per platform, each pilot on its own node:
+The hosted Daytona results above for caffe-cifar-10, query-optimize and schemelike-metacircular-eval come from one run
+on 2026-12-01 with the same Harbor, SDK and oracle agent, 3 trials at a time.
+
+The last three tasks ran again that day with the gateway and daemons at `58f4fde` and the runsc that reuses freed
+small pages (`release-20261123.0-62-devpts-isig1-cow1-recyc1`, the current default): 2 trials each, 6 at a time on
+one 24-core pilot per platform, each pilot on its own node.
 
 | | systrap (Xeon Gold 5320 node) | `--platform auto`, which chose kvm (Xeon Gold 5220R node) |
 |---|---|---|
 | caffe-cifar-10 | 0 of 2: agent timeout | 0 of 2: agent timeout |
-| query-optimize | 1 of 2: one verifier took 867 s, the other passed 900 s | 0 of 2: verifier timeout |
-| schemelike-metacircular-eval | 1 of 2: slowest case 51.4 s in the pass, past 60 s in the failure | 2 of 2: slowest cases 49.8 and 55.6 s |
+| query-optimize | 1 of 2: one verifier took 867 s, the other hit the 900 s timeout | 0 of 2: verifier timeout |
+| schemelike-metacircular-eval | 1 of 2: slowest case 51.4 s in the pass, past 60 s in the failure | 2 of 2: slowest cases 43.0 to 55.6 s |
 
-Under that load its two two-layer cases took 43 to 56 s on the kvm pilot, against 26 s with kvm on an idle Gold
-5320 node, so a loaded pilot can still push the case past 60 s. The two pilots ran on different CPUs, so the columns compare outcomes, not the
-platforms. The SDK check (`tests/daytona_sdk_test.py`, including stop and start) passed 22 of 22 on both.
+Under that load the slowest cases took 43.0 to 55.6 s on the kvm pilot, against 26.0 s with kvm on an idle Gold
+5320 node, and one systrap trial ran past 60 s. The two pilots ran on different CPUs, so a difference between the
+columns may come from the CPU as well as the platform. The SDK check (including stop and start) passed 22 of 22 on both.
 
 ## How the harder parts work
 
