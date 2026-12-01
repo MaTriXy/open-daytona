@@ -1,0 +1,397 @@
+diff --git a/pkg/sentry/fsimpl/gofer/gofer.go b/pkg/sentry/fsimpl/gofer/gofer.go
+--- a/pkg/sentry/fsimpl/gofer/gofer.go
++++ b/pkg/sentry/fsimpl/gofer/gofer.go
+@@ -1060,6 +1060,11 @@ type inode struct {
+ 	// translations to mmapFile continue to work correctly until invalidated.
+ 	mmapFile fsutil.MmapCachedFile
+ 
++	// hostReads counts reads of a regular file on a read-only mount that went
++	// to its host FD; past mappedReadThreshold, such reads copy from
++	// mmapFile's mappings instead (see dentryReadWriter.ReadToBlocks).
++	hostReads atomicbitops.Uint32 `state:"nosave"`
++
+ 	// If this inode represents a symbolic link, InteropModeShared is not in
+ 	// effect, and haveTarget is true, target is the symlink target. haveTarget
+ 	// and target are protected by dataMu.
+@@ -1170,6 +1175,7 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
+ 	i.writeFD.Store(-1)
+ 	i.mmapFD.Store(-1)
+ 
++	i.mmapFile.ReleaseReadMappings()
+ 	i.mmapFile.MappableRelease() // eventually closes realMmapFD
+ }
+ 
+diff --git a/pkg/sentry/fsimpl/gofer/inode_impl.go b/pkg/sentry/fsimpl/gofer/inode_impl.go
+--- a/pkg/sentry/fsimpl/gofer/inode_impl.go
++++ b/pkg/sentry/fsimpl/gofer/inode_impl.go
+@@ -166,6 +166,7 @@ func (i *inode) closeHostFDs() {
+ 	i.writeFD = atomicbitops.FromInt32(-1)
+ 	i.mmapFD = atomicbitops.FromInt32(-1)
+ 
++	i.mmapFile.ReleaseReadMappings()
+ 	i.mmapFile.MappableRelease() // eventually closes realMmapFD
+ 
+ 	switch it := i.impl.(type) {
+diff --git a/pkg/sentry/fsimpl/gofer/regular_file.go b/pkg/sentry/fsimpl/gofer/regular_file.go
+--- a/pkg/sentry/fsimpl/gofer/regular_file.go
++++ b/pkg/sentry/fsimpl/gofer/regular_file.go
+@@ -158,6 +158,11 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
+ 		}
+ 	} else {
+ 		rw := getDentryReadWriter(ctx, d, offset)
++		// On a read-only mount (the lower layers of an overlay, such as an
++		// image's root filesystem under --overlay2), nothing in the sandbox
++		// writes the file, so the cached size is authoritative and reads can
++		// copy from the sentry's mapping of the host FD.
++		rw.mapped = fd.vfsfd.Mount().ReadOnly()
+ 		n, readErr = dst.CopyOutFrom(ctx, rw)
+ 		putDentryReadWriter(rw)
+ 		if d.inode.fs.opts.interop != InteropModeShared {
+@@ -332,11 +337,19 @@ func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts
+ 	return n, err
+ }
+ 
++// mappedReadThreshold is the number of reads of a file that go to its host FD
++// before later reads copy from the sentry's mapping of it, so that a file read
++// once or twice (an import, a compiler reading its sources) costs no mapping.
++const mappedReadThreshold = 16
++
+ type dentryReadWriter struct {
+ 	ctx    context.Context
+ 	d      *dentry
+ 	off    uint64
+ 	direct bool
++	// If mapped is true, reads that would go to the host FD copy from the
++	// sentry's mapping of it instead (see ReadToBlocks).
++	mapped bool
+ }
+ 
+ var dentryReadWriterPool = sync.Pool{
+@@ -351,6 +364,7 @@ func getDentryReadWriter(ctx context.Context, d *dentry, offset int64) *dentryRe
+ 	rw.d = d
+ 	rw.off = uint64(offset)
+ 	rw.direct = false
++	rw.mapped = false
+ 	return rw
+ }
+ 
+@@ -375,9 +389,32 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error)
+ 	defer rw.d.inode.handleMu.RUnlock()
+ 	h := rw.d.inode.readHandle()
+ 	if (rw.d.inode.mmapFD.RacyLoad() >= 0 && !rw.d.inode.fs.opts.forcePageCache) || rw.d.inode.fs.opts.interop == InteropModeShared || rw.direct {
++		var done uint64
++		if rw.mapped && !rw.direct && rw.d.inode.fs.opts.interop != InteropModeShared && rw.d.inode.mmapFD.RacyLoad() >= 0 && !rw.d.inode.fs.opts.forcePageCache &&
++			(rw.d.inode.hostReads.Load() >= mappedReadThreshold || rw.d.inode.hostReads.Add(1) > mappedReadThreshold) {
++			// Copy from the sentry's mapping of the host FD (which is
++			// coherent with it): for a file read many times, a host read
++			// per call costs more than the copy and the one-time mapping.
++			// What it does not copy (past the bound on mapped chunks, or
++			// after an error) is read from the host FD below.
++			end := rw.d.inode.size.Load()
++			if rw.off >= end {
++				return 0, io.EOF
++			}
++			if rend := rw.off + dsts.NumBytes(); rend > rw.off && rend < end {
++				end = rend
++			}
++			n, err := rw.d.inode.mmapFile.ReadMapped(dsts, rw.off, end)
++			done = n
++			rw.off += n
++			dsts = dsts.DropFirst64(n)
++			if err == nil && (rw.off == end || dsts.IsEmpty()) {
++				return done, nil
++			}
++		}
+ 		n, err := h.readToBlocksAt(rw.ctx, dsts, rw.off)
+ 		rw.off += n
+-		return n, err
++		return done + n, err
+ 	}
+ 
+ 	// Otherwise read from/through the cache.
+diff --git a/pkg/sentry/fsutil/mmap_cached_file.go b/pkg/sentry/fsutil/mmap_cached_file.go
+--- a/pkg/sentry/fsutil/mmap_cached_file.go
++++ b/pkg/sentry/fsutil/mmap_cached_file.go
+@@ -79,6 +79,14 @@ type MmapCachedFile struct {
+ 	//
+ 	// +checklocks:mapsMu
+ 	oldMappings map[uint64]oldMapping `state:"nosave"`
++
++	// readChunks is the set of chunks that ReadMapped keeps mapped for
++	// read(2) and friends, which do not hold page references in refs: a chunk
++	// in readChunks stays mapped when its refs drop to zero, and is unmapped by
++	// ReleaseReadMappings if its refs are zero then.
++	//
++	// +checklocks:mapsMu
++	readChunks map[uint64]struct{} `state:"nosave"`
+ }
+ 
+ // chunkShift returns the binary log of the chunk size, which is the huge page
+@@ -241,7 +249,9 @@ func (f *MmapCachedFile) decRefUnaccounted(fr memmap.FileRange) {
+ 			// This would also let us drop Add/RemoveMapping.
+ 			f.mapsMu.Lock()
+ 			if m, ok := f.mappings[chunkStart]; ok {
+-				f.unmapAndRemove(chunkStart, m)
++				if _, read := f.readChunks[chunkStart]; !read {
++					f.unmapAndRemove(chunkStart, m)
++				}
+ 			}
+ 			f.mapsMu.Unlock()
+ 		case refs < pgs:
+@@ -409,6 +419,99 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
+ 	return nil
+ }
+ 
++// maxReadMappedChunks bounds the chunks that ReadMapped keeps mapped across
++// all files of the sentry (each is chunkSize() of address space and one host
++// VMA). Past it, ReadMapped returns errReadMappedFull and the caller reads
++// through the host FD instead.
++const maxReadMappedChunks = 2048
++
++var readMappedChunks atomicbitops.Int64
++
++var errReadMappedFull = unix.ENOSPC
++
++// ReadMapped copies the file's bytes in [off, end) to dsts by copying from
++// the sentry's mapping of the host FD instead of reading the host FD, which
++// costs a host system call per read. Chunks it maps stay mapped for later
++// reads until ReleaseReadMappings.
++//
++// It returns the number of bytes copied, which is less than end-off if dsts
++// is shorter or if an error occurred; the caller reads the rest through the
++// host FD. The caller must ensure that [off, end) is within the file (a
++// mapping of a page past its end raises SIGBUS, which safecopy turns into an
++// error), and must hold whatever lock prevents a concurrent
++// ReleaseReadMappings.
++func (f *MmapCachedFile) ReadMapped(dsts safemem.BlockSeq, off, end uint64) (uint64, error) {
++	var done uint64
++	for off < end && !dsts.IsEmpty() {
++		chunkStart := off &^ chunkMask()
++		chunkEnd := chunkStart + chunkSize()
++		if chunkEnd == 0 || chunkEnd > end {
++			chunkEnd = end
++		}
++		addr, err := f.readChunk(chunkStart)
++		if err != nil {
++			return done, err
++		}
++		src := unsafeBlockFromMapping(addr, int(chunkSize())).TakeFirst64(chunkEnd - chunkStart).DropFirst64(off - chunkStart)
++		n, err := safemem.CopySeq(dsts, safemem.BlockSeqOf(src))
++		done += n
++		off += n
++		dsts = dsts.DropFirst64(n)
++		if err != nil {
++			return done, err
++		}
++	}
++	return done, nil
++}
++
++// readChunk returns the address of the sentry's mapping of the chunk at
++// chunkStart, mapping it and adding it to f.readChunks if needed.
++func (f *MmapCachedFile) readChunk(chunkStart uint64) (uintptr, error) {
++	f.mapsMu.Lock()
++	defer f.mapsMu.Unlock()
++	_, held := f.readChunks[chunkStart]
++	if held {
++		if m, ok := f.mappings[chunkStart]; ok {
++			return m.addr, nil
++		}
++	} else if readMappedChunks.Add(1) > maxReadMappedChunks {
++		readMappedChunks.Add(-1)
++		return 0, errReadMappedFull
++	}
++	var addr uintptr
++	if err := f.forEachMappingBlockLocked(memmap.FileRange{Start: chunkStart, End: chunkStart + chunkSize()}, false, func(b safemem.Block) {
++		addr = b.Addr()
++	}); err != nil {
++		if !held {
++			readMappedChunks.Add(-1)
++		}
++		return 0, err
++	}
++	if f.readChunks == nil {
++		f.readChunks = make(map[uint64]struct{})
++	}
++	f.readChunks[chunkStart] = struct{}{}
++	return addr, nil
++}
++
++// ReleaseReadMappings releases the chunks that ReadMapped kept mapped,
++// unmapping those that no page reference holds.
++func (f *MmapCachedFile) ReleaseReadMappings() {
++	f.refsMu.Lock()
++	defer f.refsMu.Unlock()
++	f.mapsMu.Lock()
++	defer f.mapsMu.Unlock()
++	for chunkStart := range f.readChunks {
++		if f.refs[chunkStart] == 0 {
++			if m, ok := f.mappings[chunkStart]; ok {
++				f.unmapAndRemove(chunkStart, m)
++			}
++		}
++		readMappedChunks.Add(-1)
++	}
++	f.readChunks = nil
++}
++
+ // RegenerateMappings stages replacement mappings from newFD while holding
+ // f.mapsMu, invokes replaceFD to replace the underlying file descriptor, and
+ // publishes the staged mappings if both succeed.
+diff --git a/pkg/sentry/fsutil/mmap_read_test.go b/pkg/sentry/fsutil/mmap_read_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/sentry/fsutil/mmap_read_test.go
+@@ -0,0 +1,152 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package fsutil
++
++import (
++	"bytes"
++	"math/rand"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/safemem"
++)
++
++// newReadTestFile returns a MmapCachedFile of a new host file of size bytes
++// of pseudo-random content, and that content.
++func newReadTestFile(t *testing.T, size int) (*MmapCachedFile, []byte) {
++	t.Helper()
++	want := make([]byte, size)
++	rand.New(rand.NewSource(1)).Read(want)
++	p := filepath.Join(t.TempDir(), "f")
++	if err := os.WriteFile(p, want, 0600); err != nil {
++		t.Fatal(err)
++	}
++	fd, err := os.Open(p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f := &MmapCachedFile{}
++	// f owns the FD from here: ReleaseReadMappings then MappableRelease
++	// close it.
++	f.SetFD(int(fd.Fd()))
++	t.Cleanup(func() {
++		f.ReleaseReadMappings()
++		f.MappableRelease()
++		fd.Close()
++	})
++	return f, want
++}
++
++func readMapped(t *testing.T, f *MmapCachedFile, off, end uint64, bufLen int) ([]byte, uint64) {
++	t.Helper()
++	buf := make([]byte, bufLen)
++	n, err := f.ReadMapped(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), off, end)
++	if err != nil {
++		t.Fatalf("ReadMapped(%d, %d): %v", off, end, err)
++	}
++	return buf[:n], n
++}
++
++// TestReadMappedContent reads ranges within one chunk, across a chunk
++// boundary and up to the file's unaligned end, and compares them with the
++// file.
++func TestReadMappedContent(t *testing.T) {
++	size := int(chunkSize())*2 + 12345
++	f, want := newReadTestFile(t, size)
++	for _, r := range []struct{ off, end uint64 }{
++		{0, 4096},
++		{100, 164},
++		{chunkSize() - 1000, chunkSize() + 1000},
++		{0, uint64(size)},
++		{uint64(size) - 10, uint64(size)},
++	} {
++		got, n := readMapped(t, f, r.off, r.end, int(r.end-r.off))
++		if n != r.end-r.off || !bytes.Equal(got, want[r.off:r.end]) {
++			t.Errorf("ReadMapped(%d, %d): got %d bytes, content equal %v", r.off, r.end, n, bytes.Equal(got, want[r.off:r.off+n]))
++		}
++	}
++	// A destination shorter than the range: copies only what fits.
++	if got, n := readMapped(t, f, 10, 5000, 100); n != 100 || !bytes.Equal(got, want[10:110]) {
++		t.Errorf("short destination: got %d bytes", n)
++	}
++}
++
++// TestReadMappedKeepsChunksMapped checks that chunks ReadMapped maps stay
++// mapped for later reads, also when page references from application
++// mappings of the same chunk come and go, and that ReleaseReadMappings
++// unmaps them.
++func TestReadMappedKeepsChunksMapped(t *testing.T) {
++	f, _ := newReadTestFile(t, int(chunkSize())+4096)
++	before := readMappedChunks.Load()
++	readMapped(t, f, 0, 4096, 4096)
++	readMapped(t, f, chunkSize(), chunkSize()+4096, 4096)
++	f.mapsMu.Lock()
++	nmaps, nread := len(f.mappings), len(f.readChunks)
++	f.mapsMu.Unlock()
++	if nmaps != 2 || nread != 2 || readMappedChunks.Load() != before+2 {
++		t.Fatalf("after reads of two chunks: %d mappings, %d read chunks, %d counted; want 2, 2, 2", nmaps, nread, readMappedChunks.Load()-before)
++	}
++	// An application mapping of the first chunk comes and goes: the chunk
++	// stays mapped for reads.
++	ar := hostarch.AddrRange{Start: 0x10000, End: 0x10000 + hostarch.PageSize}
++	f.AddMapping(ar, 0)
++	f.RemoveMapping(ar, 0)
++	f.mapsMu.Lock()
++	_, ok := f.mappings[0]
++	f.mapsMu.Unlock()
++	if !ok {
++		t.Fatalf("chunk 0 was unmapped when its page references dropped to zero while ReadMapped held it")
++	}
++	// An application mapping held across the release keeps its chunk mapped.
++	f.AddMapping(ar, 0)
++	f.ReleaseReadMappings()
++	f.mapsMu.Lock()
++	_, ok0 := f.mappings[0]
++	_, ok1 := f.mappings[chunkSize()]
++	nread = len(f.readChunks)
++	f.mapsMu.Unlock()
++	if !ok0 || ok1 || nread != 0 || readMappedChunks.Load() != before {
++		t.Fatalf("after ReleaseReadMappings: chunk 0 mapped %v (want true), chunk 1 mapped %v (want false), %d read chunks, %d counted", ok0, ok1, nread, readMappedChunks.Load()-before)
++	}
++	f.RemoveMapping(ar, 0)
++	f.mapsMu.Lock()
++	_, ok0 = f.mappings[0]
++	f.mapsMu.Unlock()
++	if ok0 {
++		t.Fatalf("chunk 0 still mapped after its last page reference was dropped")
++	}
++}
++
++// TestReadMappedBound checks that past maxReadMappedChunks ReadMapped maps
++// nothing more and returns an error, so the caller reads the host FD.
++func TestReadMappedBound(t *testing.T) {
++	f, _ := newReadTestFile(t, int(chunkSize())*2)
++	saved := readMappedChunks.Load()
++	readMappedChunks.Store(maxReadMappedChunks)
++	defer readMappedChunks.Store(saved)
++	buf := make([]byte, 4096)
++	n, err := f.ReadMapped(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), 0, 4096)
++	if n != 0 || err == nil {
++		t.Fatalf("ReadMapped at the bound: %d bytes, err %v; want 0 bytes and an error", n, err)
++	}
++	f.mapsMu.Lock()
++	nmaps := len(f.mappings)
++	f.mapsMu.Unlock()
++	if nmaps != 0 || readMappedChunks.Load() != maxReadMappedChunks {
++		t.Fatalf("ReadMapped at the bound left %d mappings and the count at %d", nmaps, readMappedChunks.Load())
++	}
++}

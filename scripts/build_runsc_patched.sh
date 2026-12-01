@@ -1,12 +1,14 @@
 #!/bin/bash
 # Build the runsc that sbxd/install_runsc.sh installs by default: gVisor at release-20261123.0-62 (a commit on its `go`
 # branch, a plain Go module with generated files checked in, built with `go build`, no Bazel; the first one whose
-# nvproxy supports NVIDIA driver 615.71.10, google/gvisor#17018, so GPU sandboxes run on such nodes) plus three patches:
+# nvproxy supports NVIDIA driver 615.71.10, google/gvisor#17018, so GPU sandboxes run on such nodes) plus four patches:
 # patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062;
 # patches/cow-break-page-granular.patch, which copies only the written pages on a copy-on-write break, as Linux does
-# (upstream copies the 2 MiB around them, so forked workers hold far more memory than under Linux); and
+# (upstream copies the 2 MiB around them, so forked workers hold far more memory than under Linux);
 # patches/recycle-small-waste.patch, which lets small mappings reuse recently freed pages instead of having them
-# decommitted and faulted in again (docs/design.md, "Memory", for both).
+# decommitted and faulted in again (docs/design.md, "Memory", for both); and patches/read-through-host-mapping.patch,
+# which serves repeated reads of a file on a read-only mount (an image's root filesystem) by copying from the
+# sentry's mapping of its host file descriptor instead of a host read per call (docs/design.md, "File reads").
 #
 # Output: dist/runsc-<label>-<arch>.tar.gz holding runsc and gvisor-bin/ in the layout of gVisor's own release tarball:
 # runsc and its Go sidecars (gvisor_sentry, which carries the patches, runsc-netgofer, runsc-metric-server,
@@ -29,10 +31,11 @@ commit=2b28ba4fface1d0ee0136c84da507d93c91e41e1   # go branch: "Merge release-20
 release=20261123.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261123.0-62-devpts-isig1-cow1-recyc1
+label=release-20261123.0-62-devpts-isig1-cow1-recyc1-mapr1
 patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
 cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933
-recycle-small-waste.patch:e11275499fe3e67dc6abb457198c8c918913d6cfc025e8d39d00639e5194ba58"
+recycle-small-waste.patch:e11275499fe3e67dc6abb457198c8c918913d6cfc025e8d39d00639e5194ba58
+read-through-host-mapping.patch:6d6a962688b6130b305ae89963f9a83047315f552cb4f229ae67291194ccf83e"
 work=$root/tmp/runsc-build
 src=$work/gvisor
 stage=$work/stage-$arch
@@ -63,9 +66,10 @@ echo "$want  $up" | sha512sum -c -
 tar -xjf "$up" -C "$stage" gvisor-bin
 rm -f "$stage"/gvisor-bin/{gvisor_sentry,runsc-netgofer,runsc-metric-server,checkpointgofer}
 
-# the patches' own Go tests (patches/recycle-small-waste.patch carries some), run where they can: on a Linux host
+# the patches' own Go tests (patches/recycle-small-waste.patch and patches/read-through-host-mapping.patch carry
+# some), run where they can: on a Linux host
 if [ "$(uname -s)" = Linux ]; then
-  (cd "$src" && GOTOOLCHAIN=go1.27.3 CGO_ENABLED=0 GOFLAGS=-buildvcs=false go test -count=1 ./pkg/sentry/pgalloc/)
+  (cd "$src" && GOTOOLCHAIN=go1.27.3 CGO_ENABLED=0 GOFLAGS=-buildvcs=false go test -count=1 ./pkg/sentry/pgalloc/ ./pkg/sentry/fsutil/)
 fi
 export GOTOOLCHAIN=go1.27.3 GOOS=linux GOARCH=$arch CGO_ENABLED=0 GOFLAGS=-buildvcs=false
 ld="-s -w -X gvisor.dev/gvisor/runsc/version.version=$label"
