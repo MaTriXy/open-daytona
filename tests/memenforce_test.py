@@ -466,6 +466,54 @@ s.used = 1100 << 20
 v = s.choose_victim(me.GB)
 check("bursty_allocator_reread_at_limit", v and v[0] == 20 and v[1]["rss_kb"] == 1000 << 10, v and v[:2])
 
+# dd writing a 6 GiB buffer in one read() (~4.3 s): snapshots taken during it take 0.6-0.8 s, so the freshest can be
+# 1.4 s old at the limit; it still names dd, and the kill is the first call (a 1.0 s cap made it choose again, and dd
+# exited 0 while that choice stalled)
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 45: ("dd", 4 << 20, None, 0.1)}
+s, sim = simbox("dd6-old-snapshot", procs)
+s.snap = (time.time() - 1.4, (45, {"rss_kb": 4 << 20, "adj": 0, "comm": "dd", "state": "estimated"}, [45], 4 << 30))
+s.used, s.busy = 4200 << 20, True
+s.oom_kill(4200 << 20, 4 * me.GB)
+S = sim()
+check("dd6_older_snapshot_used", S["kills"] == [45] and S["calls"][0] == "kill" and outcomes(S)["3"] is None,
+      (S["kills"], S["calls"][:3]))
+
+# a snapshot does not read again an idle process read SNAP_REREAD ago or less (its reads can stall), but does read a
+# process never read
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 4: ("bash", 3000, None, 0.1)}
+s, sim = simbox("snap-no-reread", procs)
+s.known = {3: {"rss_kb": 2600, "adj": 0, "comm": "sleep", "state": "S"}}
+s.read_t = {3: time.time() - 0.5}
+s.used = 400 << 20
+s.snapshot(s.used, me.GB)
+check("snapshot_skips_recent_reads", sim()["calls"].count("read") == 2, sim()["calls"])
+
+# a read whose output a stray child of runsc holds open past the kill (a session of its own, 3 s) still ends at its
+# timeout
+d = os.path.join(me.SBX, "held-pipe")
+os.makedirs(os.path.join(d, "state"), exist_ok=True)
+held = os.path.join(d, "held.sh")
+with open(held, "w") as f:
+    f.write('python3 -c "import os, time; os.setsid(); time.sleep(3)" &\nsleep 10\n')
+s = me.Sb({"id": "held-pipe", "memory_gb": 1, "state_dir": os.path.join(d, "state"), "runsc": ["/bin/sh", held],
+           "cid": "c-held"})
+t0 = time.time()
+st = s.proc_status(15, 0.3)
+check("timeout_not_held_by_child_pipe", st == "timeout" and time.time() - t0 < 1.5, (st, round(time.time() - t0, 2)))
+
+# while the last snapshot's victim (named for the unaccounted charge) still runs and the charge climbs, a snapshot
+# keeps it after a `ps` alone, with no status read that could hold up the kill
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 45: ("dd", 1 << 20, None, 0.1)}
+s, sim = simbox("keep-victim", procs)
+S = sim()
+S["procs"]["45"]["c"] = 97
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.snap = (time.time() - 0.1, (45, {"rss_kb": 500 << 10, "adj": 0, "comm": "dd", "state": "estimated"}, [45], 510 << 20))
+s.used = 700 << 20
+s.snapshot(s.used, me.GB)
+check("snapshot_keeps_running_victim_with_ps_only", s.snap[1] and s.snap[1][0] == 45 and sim()["calls"] == ["ps"],
+      (s.snap[1] and s.snap[1][:2], sim()["calls"]))
+
 # a status read from before an exec (pid 20 was a shell, now dd) is not used for dd
 procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 20: ("dd", 1536 << 10, None, 0.1, LATE)}
 s, sim = simbox("exec-cache", procs)

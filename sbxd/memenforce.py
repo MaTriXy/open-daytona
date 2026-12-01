@@ -70,7 +70,10 @@ SNAP_FRACTION = 0.25  # above this share of its limit, a sandbox's victim is kep
 # leaves ~0.75 s for a snapshot before a 1 GiB limit (ps and the reads took up to 0.55 s on a cluster node)
 SNAP_FAST, SNAP_SLOW = 0.1, 2.0  # seconds between snapshots while the charge climbs / while it does not
 SNAP_RISE = 0.05  # climbing: up by this share of the limit since the last snapshot
-SNAP_MAX_AGE = 1.0  # oldest snapshot that may name the victim at the limit
+SNAP_MAX_AGE = 3.0  # oldest snapshot that may name the victim at the limit: dd's one 6 GiB read lasts ~4.3 s, and
+# snapshots taken during it can each take 0.6-0.8 s; one rejected at 1.0 s left that dd to exit 0 (a victim gone by the
+# kill only fails the kill, and the choice is made then)
+SNAP_REREAD = 2.0  # a snapshot does not read again an idle process read this recently (its reads can stall)
 CENSUS_SEC = 5.0  # below SNAP_FRACTION: how often processes not read yet are read
 SETTLE_MAX = 120.0  # longest wait for a victim to exit and its memory to leave before judging again (measured: 28 s
 # for a dd killed inside a 1.5 GiB read on a loaded host); the backstop covers growth meanwhile
@@ -151,6 +154,7 @@ class Sb:
         self.snap = None  # (time, (pid, status, unread, held) or None) of the last victim chosen in advance
         self.snap_used, self.snap_t, self.snap_busy = 0, 0.0, False
         self.known = {}  # pid -> its last status read (choose_victim)
+        self.read_t = {}  # pid -> when that read was
         self.reads, self.reads_lock, self.killing = set(), threading.Lock(), False
         self.census_t = 0.0
         self.hist = collections.deque(maxlen=32)  # (time, charge) of the main loop's last passes (charge_rising)
@@ -204,8 +208,15 @@ class Sb:
         try:
             out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_group(p)  # runsc's own children hold its output open: killing runsc alone waited 0.34 s for them
-            p.communicate()
+            # not a wait for its output to close: a child of runsc in a session of its own can hold it open past the
+            # group kill (a 0.15 s read took up to 1.6 s that way); the pipes are dropped and runsc reaped meanwhile
+            _kill_group(p)
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+            threading.Thread(target=p.wait, daemon=True).start()
             raise
         finally:
             with self.reads_lock:
@@ -294,14 +305,16 @@ class Sb:
                 sts[p] = self.proc_status(p, min(READ_FAST, left)) if left > 0.01 else "timeout"
                 self.timing.append(("read", p, round(time.time() - t, 3)))
                 if isinstance(sts[p], dict):
-                    self.known[p] = sts[p]
+                    self.known[p], self.read_t[p] = sts[p], time.time()
             return True
 
         def judge():
             running = [p for p in table if table[p]["C"] >= BUSY_C]
             # a snapshot refreshes what it can; at the limit what is known is used as it is and only processes never
             # read are read (reads can stall then, whichever process they ask about)
-            todo = [p for p in table if p not in running and p not in sts and (snapshot or p not in self.known)]
+            todo = [p for p in table if p not in running and p not in sts
+                    and (p not in self.known
+                         or snapshot and time.time() - self.read_t.get(p, 0) >= SNAP_REREAD)]
             if not read(todo):
                 return None
             for p in table:
@@ -396,7 +409,7 @@ class Sb:
                     continue
                 st = self.proc_status(p, READ_FAST)
                 if isinstance(st, dict):
-                    self.known[p] = st
+                    self.known[p], self.read_t[p] = st, time.time()
         except Exception:
             LOG("census_error", id=self.id, error=traceback.format_exc()[-300:])
         finally:
@@ -414,7 +427,7 @@ class Sb:
         """Choose the victim now and keep it (thread; started by the main loop when want_snapshot)."""
         t = time.time()
         try:
-            v = self.choose_victim(limit, snapshot=True)
+            v = self.keep_running_victim(limit) or self.choose_victim(limit, snapshot=True)
             if self.killing:
                 return
             self.snap = (t, v)
@@ -426,6 +439,22 @@ class Sb:
             LOG("snapshot_error", id=self.id, error=traceback.format_exc()[-300:])
         finally:
             self.snap_used, self.snap_t, self.snap_busy = used, t, False
+
+    def keep_running_victim(self, limit):
+        """The last snapshot's victim, if it was named for the charge it does not account for (status "estimated")
+        and `runsc ps` still shows it running under the same command: kept, with that charge as its estimate, after a
+        `ps` alone. A snapshot redone while an allocator climbs then sends no status read: one still in the sandbox
+        when the kill goes out holds the kill up behind it (kills from a snapshot took up to 0.3-0.6 s, and a dd at
+        1.7 GB/s ended first)."""
+        prev = self.snap[1] if self.snap else None
+        if not prev or prev[1].get("state") != "estimated":
+            return None
+        r = self.runsc("ps", self.spec["cid"], timeout=PS_TIMEOUT)
+        p = next((x for x in parse_ps(r.stdout) if x["PID"] == prev[0]), None)
+        if not p or p["C"] < BUSY_C or not p["Cmd"].startswith(prev[1]["comm"][:15]) or not self.charge_rising():
+            return None
+        rest = max(0, max(self.used, limit) - (REST_CHARGE or 0) - (prev[3] - (prev[1]["rss_kb"] << 10)))
+        return (prev[0], dict(prev[1], rss_kb=rest >> 10), prev[2], prev[3] - (prev[1]["rss_kb"] << 10) + rest)
 
     def oom_kill(self, used, limit):
         """Past the limit: SIGKILL the victim, from a fresh snapshot (one runsc kill) or chosen now, then wait until it
@@ -481,7 +510,7 @@ class Sb:
             LOG("oom_kill", id=self.id, pid=str(pid), comm=st["comm"], rss_mb=st["rss_kb"] >> 10, rss_from=st["state"],
                 used_mb=used >> 20,
                 limit_mb=limit >> 20, kill_secs=round(time.time() - t0, 3), snapshot_age=snap_age,
-                snapshot=snap_note,
+                snapshot=snap_note, timing=None if snap_age is not None else self.timing,
                 peak_mb=self.peak >> 20, unread=unread, confirmed=r is not None)
             self.wait_gone(pid, limit, t0)
             self.wait_released(limit, t0)
