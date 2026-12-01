@@ -937,7 +937,8 @@ class Sandbox:
         # sandbox that dies says why without full debug logs
         panic = ["--panic-log=" + os.path.join(self.d, "runsc-panic.log")] if a and a[0] == "run" else []
         nv = ["--nvproxy"] + SRV.nvproxy_flags if m.get("gpus") else []
-        return [SRV.runsc] + rootless + debug + panic + nv + ["--ignore-cgroups"] + net + [
+        plat = platform_flags(SRV.a.platform, bool(m.get("gpus")))
+        return [SRV.runsc] + rootless + debug + panic + nv + plat + ["--ignore-cgroups"] + net + [
                 "--overlay2=root:dir=%s,size=%dg" % (os.path.join(self.d, "upper"), int(m["disk_gb"])),
                 "--root=" + self.state_dir] + list(a)
 
@@ -2020,7 +2021,7 @@ class Server:
                 "gpus": len(self.gpu_devices), "gpus_free": len(self.gpu_free), "gpu_type": self.gpu_type,
                 "max_sandboxes": self.a.max_sandboxes, "loadavg": open("/proc/loadavg").read().split()[:3],
                 "warming": {k: v for k, v in self.warming.items() if k != "t0"} if self.warming else None,
-                "prebuilt": self.prebuilt, "draining": self.draining}
+                "prebuilt": self.prebuilt, "draining": self.draining, "platform": self.a.platform}
 
     def pick_cpus(self, n, pool=None):
         pool = pool or self.cpus
@@ -2605,6 +2606,20 @@ class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 SRV = None
 
 
+def platform_flags(platform, gpus):
+    """runsc's --platform for a sandbox under the daemon's --platform. A GPU sandbox runs on systrap even under kvm:
+    gVisor's nvproxy is not reliable on kvm (gVisor's GPU guide), and `auto` skips kvm for GPU sandboxes itself."""
+    if platform == "kvm" and gpus:
+        platform = "systrap"
+    return ["--platform=" + platform]
+
+
+def check_platform(platform, kvm_dev="/dev/kvm"):
+    """--platform kvm needs /dev/kvm open for reading and writing by the daemon's user; fail at start, not per create."""
+    if platform == "kvm" and not os.access(kvm_dev, os.R_OK | os.W_OK):
+        raise SystemExit("--platform kvm: %s is missing or not read-write for this user (use systrap or auto)" % kvm_dev)
+
+
 def main():
     global SRV, LOG, IMAGE_KEY_EXTRA
     ap = argparse.ArgumentParser()
@@ -2690,7 +2705,15 @@ def main():
                     help="the GPU type name creates ask for (gpu_type), e.g. H100 (default: from nvidia-smi)")
     ap.add_argument("--nvproxy-flags", default=os.environ.get("SBX_NVPROXY_FLAGS", ""),
                     help="further runsc flags for GPU sandboxes, e.g. --nvproxy-driver-version=<v>")
+    ap.add_argument("--platform", default="systrap", choices=("systrap", "kvm", "auto"),
+                    help="gVisor platform of the sandboxes: systrap (any Linux host); kvm (needs /dev/kvm read-write: "
+                         "system calls and mmap churn far cheaper, first touches of new memory and file reads "
+                         "dearer; docs/design.md, \"Platform\"; GPU sandboxes stay on systrap); auto (gVisor's choice: "
+                         "kvm where /dev/kvm works and the host is not a VM, else systrap). A stopped sandbox restores "
+                         "under the daemon's current platform: whether a checkpoint taken on another one restores "
+                         "is untested, so change it only on a node without stopped sandboxes")
     a = ap.parse_args()
+    check_platform(a.platform)
     # Prefer Python 3.11+, whose subprocess starts children with vfork: Python 3.9 forks, holding the GIL while it
     # copies the page tables of a process with ~1000 threads, and at 300 sandboxes per daemon that fork was 73% of the
     # GIL's time (py-spy --gil) and every exec waited ~5 s. SBX_PYTHON names a 3.11+ interpreter to re-exec under.
