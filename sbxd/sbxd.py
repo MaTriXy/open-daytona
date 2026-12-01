@@ -580,7 +580,7 @@ class ImageCache:
     def prefetch_base(self, spec):
         """A Dockerfile's FROM image, made present in this cache as an image of its own (from the shared cache when
         it is there, so a node without internet access builds on it) before the build that needs it takes a build
-        slot; build_image then starts from a hard-link copy of it instead of pulling it again. A failure is left to
+        slot; build_image then starts from a copy of it instead of pulling it again. A failure is left to
         build_image, which pulls the base itself."""
         if not spec.get("dockerfile"):
             return
@@ -705,8 +705,7 @@ def du(path):
 def rmtree(p):
     shutil.rmtree(p, ignore_errors=True)
     if os.path.exists(p):  # fakeroot-built trees can hold dirs without the write bit
-        # directories only: a built image's files can be hard links into a cached image (build_image), whose modes a
-        # chmod of the files would change too
+        # directories only: removing an entry needs write permission on its directory, never on the file itself
         subprocess.run(["find", p, "-type", "d", "-exec", "chmod", "u+rwx", "{}", "+"], stderr=subprocess.DEVNULL)
         shutil.rmtree(p, ignore_errors=True)
 
@@ -1811,10 +1810,12 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
 
 
 def base_from_cache(ref, base, blog):
-    """FROM `ref` as a hard-link copy of that image in this node's cache (ImageCache.prefetch_base put it there),
-    with the owners and config recorded when it was pulled; None when it is not cached, and the caller pulls it.
-    Hard links are safe: sandboxes and build sandboxes write to an overlay above the rootfs, the host-side COPY below
-    replaces files rather than writing into them, and _write_env unlinks before it writes."""
+    """FROM `ref` as a copy of that image in this node's cache (ImageCache.prefetch_base put it there), with the
+    owners and config recorded when it was pulled; None when it is not cached, and the caller pulls it.
+    A copy, never hard links: gVisor passes each file's host link count through, so hard links into the cached image
+    showed every file of the built image with 2 links inside the sandbox, where Docker shows 1, and a verifier that
+    refuses hard-linked files (an anti-tampering check) rejected the whole image. cp --reflink=auto shares the blocks
+    on a filesystem that can (XFS with reflink, btrfs) and copies them elsewhere."""
     images = getattr(SRV, "images", None)
     if images is None:
         return None
@@ -1823,11 +1824,11 @@ def base_from_cache(ref, base, blog):
         return None
     t0 = now()
     src = images.rootfs(key)
-    r = builder.run(["cp", "-al", src, base], timeout=3600)
+    r = builder.run(["cp", "-a", "--reflink=auto", src, base], timeout=3600)
     if r["rc"] == 0 and builder.ENV_OUTSIDE:
         r = builder.run(["cp", "-a", builder.env_dir(src), builder.env_dir(base)], timeout=600)
     with open(blog, "ab") as f:
-        f.write(("\n### FROM %s: cached image %s, hard-link copy rc=%s\n" % (ref, key, r["rc"])).encode())
+        f.write(("\n### FROM %s: cached image %s, copy rc=%s\n" % (ref, key, r["rc"])).encode())
     if r["rc"] != 0:
         rmtree(base)
         return None
@@ -1896,7 +1897,7 @@ def copy_on_host(base, ctx, rest, wd, env, owners):
                 if os.path.isdir(dp) and not os.path.islink(dp):
                     rmtree(dp)
                 elif os.path.lexists(dp):
-                    os.unlink(dp)  # a new file, never a write into one that may be a hard link of a cached image
+                    os.unlink(dp)  # a new file in its place, as COPY replaces it
                 shutil.copy2(sp, dp, follow_symlinks=False)
             owners.pop("/" + os.path.relpath(dp, base), None)
     rmtree(stage)
@@ -1906,7 +1907,7 @@ def copy_on_host(base, ctx, rest, wd, env, owners):
 def _write_env(rootfs, benv):
     envd = builder.env_dir(rootfs)
     os.makedirs(envd, exist_ok=True)
-    try:  # a hard link of a cached image's file when the base came from the cache (base_from_cache)
+    try:  # a new file, not a write into the base's (it may share blocks with the cached image: base_from_cache)
         os.unlink(os.path.join(envd, "91-dockerfile-replay.sh"))
     except OSError:
         pass

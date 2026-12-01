@@ -84,7 +84,8 @@ node's `/v1/health` and computes the same keys.
 
 1. FROM comes from the node's image cache when the base is there as an image of its own: before a build takes a build
    slot, the base is made present like any image (from the shared cache when it holds it, so a node without internet
-   access builds on it), and the build starts from a hard-link copy of its rootfs. Otherwise FROM is pulled by
+   access builds on it), and the build starts from a copy of its rootfs (`cp --reflink=auto`: shared blocks where the
+   filesystem can, never hard links, whose link count a sandbox would see). Otherwise FROM is pulled by
    `builder.pull_image`, a small registry client: anonymous token, manifest index, the host
    platform's manifest, every blob checked against its digest, layers applied with whiteouts and opaque directories,
    every path resolved inside the rootfs so an image symlink never writes outside it. Docker Hub references pinned by
@@ -101,9 +102,7 @@ node's `/v1/health` and computes the same keys.
    ENV, ARG, WORKDIR, USER and plain COPY of context files (a separate verifier: FROM an evaluation image, COPY
    tests/) needs neither: its COPYs are applied to the rootfs on the host with the same rules (files root:root,
    existing directories keep their modes, symlinked destinations followed). On a multi-GB base that skips exporting
-   the whole image: 0.1 s for such a build on a cached base, against seconds to minutes. Hard links into the cached
-   base are safe because sandboxes write to an overlay, and the builder replaces files rather than writing into
-   them.
+   the whole image.
 3. Builds run on their own slice of the node's cores (the last eighth, at least 4), up to 12 at a time.
 4. A build failure, retries included, is cached for 10 minutes and returned as HTTP 422.
 5. The build sandbox has `--build-cpu` cores (4), `--build-mem-gb` of memory (8, held like a sandbox's limit) and

@@ -90,6 +90,10 @@ try:
                      timeout=30)
     modes = [ln.split()[0] for ln in out.split("\n") if ln.strip()]
     check("context_modes_664_775", rc == 0 and modes == ["664", "775", "664"], out.strip())
+    # built on the cached debian image (the first sandbox's base): its files are copies, each with one link, as in
+    # Docker; hard links into the cache showed 2, and verifiers that refuse hard-linked files rejected such images
+    rc, out = c.exec(sb2["id"], "stat -c %h /etc/debian_version /bin/dash", timeout=30)
+    check("base_files_one_link", rc == 0 and out.split() == ["1", "1"], out.strip())
 finally:
     c.delete(sb2["id"])
 try:
