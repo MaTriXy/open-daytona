@@ -184,10 +184,18 @@ kernel OOM killer:
 
 - Every 50 ms it compares the sandbox's committed gVisor memory plus `--mem-rest-charge-mb` (36 MiB, what a
   cgroup-based sandbox is charged at rest) with the declared `memory` GiB.
-- Past the limit it runs a builtins-only shell script in the sandbox that SIGKILLs the process with the largest RSS,
-  weighted by `oom_score_adj`, never PID 1. The shell reports `Killed` and the exec returns 137; the sandbox and its
-  other processes live on.
-- After a kill it waits for the victim's memory to be released before judging again.
+- Past the limit it SIGKILLs the process with the largest RSS, weighted by `oom_score_adj` as the kernel weighs it,
+  never PID 1 or a process with adj -1000. It chooses from the host with runsc control calls (`runsc ps`, then
+  `runsc read` of each process's `/proc/<pid>/status` and `oom_score_adj`, then `runsc kill --pid`), which take tens
+  of milliseconds. A scan run inside the sandbox with `runsc exec` takes 15-25 s to start on a loaded host, by when
+  an allocator may have finished and a bystander gets killed instead. The shell reports `Killed` and the exec returns
+  137; the sandbox and its other processes live on.
+- After a kill it chooses no other victim until this one has exited and its memory has been released, as the kernel
+  picks no new victim while one is still exiting. A SIGKILL lands only when the victim's current system call
+  returns, so one large `read()` can keep filling memory for seconds after the kill.
+- It kills nothing while the live processes' RSS together is under the limit: the charge is then memory of a process
+  that exited (an allocator that finished while the victim was being chosen) and is about to be released. Memory no
+  process's RSS shows (tmpfs) is left to the hard line below.
 - A sandbox past 1.5x its limit plus 1 GiB gets its busiest process (most CPU time in the `runsc ps` table) killed
   from outside (`runsc kill --pid`), to protect the node from a runaway allocator.
 - When that cannot work, because `runsc ps` fails, times out or names nothing but PID 1, or because the sandbox is still

@@ -6,13 +6,29 @@ down with them.
 The limit behaves as a cgroup memory.max with no swap does under the kernel OOM killer: past the declared memory the
 largest process in the sandbox is SIGKILLed (the shell reports "Killed", rc 137) while the sandbox and its other
 processes live on. No cgroup here, so every POLL_SEC the sandbox's committed gVisor memory (its runsc-memory and
-systrap-memory files) plus --rest-charge-mb is compared with memory_gb GiB x factor, and past it OOM_KILL_SH runs in
-the sandbox (runsc exec). Polling means a fast allocator can get somewhat past the limit before the kill lands.
-A killed process's memory leaves the files over the next second or two, so after a kill the sandbox is judged again
-only once that memory is released: back under the limit, down by half the victim's RSS, or 2 s on.
+systrap-memory files) plus --rest-charge-mb is compared with memory_gb GiB x factor. Polling means a fast allocator
+can get somewhat past the limit before the kill lands.
 
-Backstop: a sandbox past HARD_FACTOR x limit + HARD_EXTRA (it kept growing while the kill was in flight, runsc exec
-waiting on a busy node, or the kill took the wrong process) gets its busiest process (most CPU time in the `runsc ps`
+Past it (oom_kill), the victim is chosen and killed from the host with runsc control calls only, which take tens of
+milliseconds: `runsc ps` for the PIDs, `runsc read` of each /proc/<pid>/status (VmRSS, State) and oom_score_adj
+(read in parallel), scored as the kernel's oom_badness weighs them (VmRSS + adj x limit / 1000), never PID 1 (the
+keep-alive shell), adj -1000 or a zombie; then `runsc kill --pid`. Not a scan script run in the sandbox with
+`runsc exec`: that takes 15-25 s to start on a loaded or emulated host, and an allocator that finishes in the meantime
+(dd exits 0) leaves a bystander to be killed, or the chosen PID is gone by the `kill`.
+(`runsc pause` cannot hold the allocator meanwhile: runsc refuses to signal a paused container, and a pause waits for
+every task's current system call to return.)
+
+No other victim is chosen until this one has left the process table (or is a zombie) and the charge has stopped
+falling, or the charge is back under the limit, as the kernel picks no new victim while one is still exiting. A
+SIGKILL lands only when the victim's current system call returns, so a process inside one large read() keeps filling
+memory for seconds after it is killed, and judging again on a timer would kill a bystander. For the same reason
+nothing is killed while the live processes' VmRSS together is under the limit: the charge is then memory a process
+that exited (an allocator that finished while its victim was being chosen) has not yet released. Control calls on a
+sandbox busy in a large system call can take seconds (10-40 s seen on an emulated host), and an allocator that
+finishes meanwhile ends normally.
+
+Backstop: a sandbox past HARD_FACTOR x limit + HARD_EXTRA (it kept growing while the kill was in flight or the
+victim was dying, or the kill took the wrong process) gets its busiest process (most CPU time in the `runsc ps`
 table, never PID 1) SIGKILLed from outside with `runsc kill --pid`, one attempt at a time, at most once a second, while
 it stays past that. A runaway allocator is the busy process; this departs from the OOM killer's choice of victim only
 for a sandbox already far past its limit, to keep the node alive. (`runsc ps --format json` lists PIDs only, so the
@@ -34,21 +50,17 @@ Control: <job dir>/mem_limit, "off" or a factor (read every 5 s).
 usage: memenforce.py --job-dir D --log F [--factor 1.0] [--rest-charge-mb 36] [--off]
 """
 import argparse, json, os, signal, subprocess, threading, time, traceback
+from concurrent.futures import ThreadPoolExecutor
 
 POLL_SEC = 0.05
 HARD_FACTOR, HARD_EXTRA = 1.5, 1 << 30
 HARD_GRACE = 10.0  # seconds past the hard line, whatever was killed, before the whole sandbox is
 PS_TIMEOUT = 10
 GB = 1 << 30
-OOM_KILL_SH = r"""L=$1; best=; bs=-1; bc=; br=0
-for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = 1 ] && continue; [ "$p" = $$ ] && continue
-  r=0; while read k v u; do [ "$k" = VmRSS: ] && r=$v; done 2>/dev/null < $d/status
-  a=0; read a 2>/dev/null < $d/oom_score_adj; [ "$a" = -1000 ] && continue
-  sc=$((r + a * L / 1000)); if [ "$sc" -gt "$bs" ]; then bs=$sc; best=$p; br=$r; read bc 2>/dev/null < $d/comm; fi
-done
-[ -n "$best" ] || { echo none; exit 3; }
-kill -9 "$best" && echo "killed $best $br $bc"
-"""
+READ_WORKERS = 16  # runsc read calls at a time while choosing a victim
+SETTLE_MAX = 120.0  # longest wait for a victim to exit and its memory to leave before judging again (measured: 28 s
+# for a dd killed inside a 1.5 GiB read on a loaded host); the backstop covers growth meanwhile
+READ_RETRY_TIMEOUT = 30  # `runsc kill`, and a second try at `runsc ps` or a status read that timed out
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--job-dir", required=True)
@@ -88,7 +100,6 @@ class Sb:
         self.used = self.peak = self.oom_kills = self.hard_kills = self.sandbox_kills = 0
         self.sandbox_kill = None
         self.busy = self.hard_busy = False
-        self.wait = None  # (time, charged bytes, victim RSS) of the last kill, until its memory is released
         self.last_hard = 0.0
         self.hard_since = None  # when it went past the hard line (None while under it)
         self.written = None
@@ -121,27 +132,119 @@ class Sb:
     def runsc(self, *args, timeout=30):
         return subprocess.run(self.spec["runsc"] + list(args), capture_output=True, text=True, timeout=timeout)
 
+    def proc_status(self, pid, timeout=None):
+        """{rss_kb, adj, comm, state} of a process in the sandbox, from /proc through runsc read; None if it is gone,
+        "timeout" if the read did not answer in time (a dying process's can take 8-17 s on a loaded host)."""
+        timeout = timeout or PS_TIMEOUT
+        try:
+            r = self.runsc("read", self.spec["cid"], "/proc/%d/status" % pid, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        if r.returncode != 0:
+            return None
+        st = {"rss_kb": 0, "adj": 0, "comm": "", "state": ""}
+        for ln in r.stdout.splitlines():
+            k, _, v = ln.partition(":")
+            if k == "VmRSS":
+                st["rss_kb"] = int(v.split()[0])
+            elif k == "Name":
+                st["comm"] = v.strip()
+            elif k == "State":
+                st["state"] = v.strip()[:1]
+        try:
+            r = self.runsc("read", self.spec["cid"], "/proc/%d/oom_score_adj" % pid, timeout=timeout)
+            st["adj"] = int(r.stdout.strip())
+        except (subprocess.TimeoutExpired, ValueError):
+            pass
+        return st
+
+    def choose_victim(self, limit):
+        """The process the kernel's OOM killer would take: largest VmRSS + adj x limit / 1000, never PID 1, adj -1000
+        or a zombie. (pid, status, PIDs whose status could not be read, VmRSS of every live process read in bytes) or
+        None. `runsc ps` or a read that times out
+        (a sandbox busy in a large system call answers late on a loaded host) is tried once more with
+        READ_RETRY_TIMEOUT; a process still unreadable is left out (and named in the log)."""
+        try:
+            r = self.runsc("ps", self.spec["cid"], timeout=PS_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            r = self.runsc("ps", self.spec["cid"], timeout=READ_RETRY_TIMEOUT)
+        pids = [p["PID"] for p in parse_ps(r.stdout) if p["PID"] > 1]
+        with ThreadPoolExecutor(max_workers=READ_WORKERS) as ex:
+            sts = dict(zip(pids, ex.map(self.proc_status, pids)))
+            slow = [p for p, st in sts.items() if st == "timeout"]
+            sts.update(zip(slow, ex.map(lambda p: self.proc_status(p, READ_RETRY_TIMEOUT), slow)))
+        unread = [p for p, st in sts.items() if st == "timeout"]
+        held = sum(st["rss_kb"] for st in sts.values() if isinstance(st, dict)) << 10
+        best, best_score = None, None
+        for pid, st in sts.items():
+            if not isinstance(st, dict) or st["state"] == "Z" or st["adj"] == -1000:
+                continue
+            score = st["rss_kb"] + st["adj"] * (limit // 1024) // 1000
+            if best_score is None or score > best_score:
+                best, best_score = (pid, st, unread, held), score
+        return best
+
     def oom_kill(self, used, limit):
-        victim = 0
+        """Past the limit: choose the victim, SIGKILL it, then wait until it is gone and its memory released. When the
+        victim is already gone by the kill (it exited while it was being chosen), the memory it leaves is still charged
+        for a second or two: that is waited out too, or the next judgement would kill a bystander for it. Runs in its
+        own thread; self.busy holds off another judgement until it returns."""
         t0 = time.time()
         try:
-            r = self.runsc("exec", "--cwd", "/", self.spec["cid"], "/bin/sh", "-c", OOM_KILL_SH, "oom",
-                           str(limit // 1024))
-            line = ([x for x in r.stdout.splitlines() if x.startswith("killed ")] or [""])[-1]
-            if line:
-                self.oom_kills += 1
-                _, pid, rss_kb, comm = (line.split(None, 3) + ["", "", "", ""])[:4]
-                victim = int(rss_kb or 0) * 1024
-                LOG("oom_kill", id=self.id, pid=pid, comm=comm, rss_mb=victim >> 20, used_mb=used >> 20,
-                    limit_mb=limit >> 20, kill_secs=round(time.time() - t0, 3), peak_mb=self.peak >> 20)
-            else:
-                LOG("oom_kill_none", id=self.id, used_mb=used >> 20, limit_mb=limit >> 20, rc=r.returncode,
-                    out=(r.stdout + r.stderr)[-200:], kill_secs=round(time.time() - t0, 3))
+            v = self.choose_victim(limit)
+            t_chosen = time.time()
+            if not v:
+                LOG("oom_kill_none", id=self.id, used_mb=used >> 20, limit_mb=limit >> 20, why="no process to kill",
+                    choose_secs=round(t_chosen - t0, 3))
+                self.wait_released(limit, t0)
+                return
+            pid, st, unread, held = v
+            if held + (REST_CHARGE or 0) <= limit and not unread:
+                # the processes left hold too little to be over the limit: the charge is memory of a process that
+                # exited meanwhile, not yet released (tmpfs, which no RSS shows, is left to the backstop)
+                LOG("oom_kill_none", id=self.id, used_mb=used >> 20, limit_mb=limit >> 20, held_mb=held >> 20,
+                    why="live processes hold less than the limit", choose_secs=round(t_chosen - t0, 3))
+                self.wait_released(limit, t0)
+                return
+            try:
+                r = self.runsc("kill", "--pid", str(pid), self.spec["cid"], "KILL", timeout=READ_RETRY_TIMEOUT)
+            except subprocess.TimeoutExpired:  # the signal may still land (seen on an emulated host): wait as after one
+                r = None
+            if r is not None and r.returncode != 0:
+                why = "runsc kill rc %s: %s" % (r.returncode, (r.stdout + r.stderr).strip()[-200:])
+                LOG("oom_kill_none", id=self.id, pid=str(pid), comm=st["comm"], used_mb=used >> 20,
+                    limit_mb=limit >> 20, why=why, choose_secs=round(t_chosen - t0, 3),
+                    kill_secs=round(time.time() - t0, 3))
+                self.wait_released(limit, t0)
+                return
+            self.oom_kills += 1
+            LOG("oom_kill", id=self.id, pid=str(pid), comm=st["comm"], rss_mb=st["rss_kb"] >> 10, used_mb=used >> 20,
+                limit_mb=limit >> 20, choose_secs=round(t_chosen - t0, 3), kill_secs=round(time.time() - t0, 3),
+                peak_mb=self.peak >> 20, unread=unread, confirmed=r is not None)
+            self.wait_gone(pid, limit, t0)
+            self.wait_released(limit, t0)
+            LOG("oom_settled", id=self.id, pid=str(pid), used_mb=self.used >> 20, secs=round(time.time() - t0, 3))
         except Exception:
             LOG("oom_kill_error", id=self.id, error=traceback.format_exc()[-300:], kill_secs=round(time.time() - t0, 3))
         finally:
-            self.wait = (time.time(), max(used, self.used), victim)
             self.busy = False
+
+    def wait_gone(self, pid, limit, t0):
+        """Until the victim has left the process table (or is a zombie), or the charge is under the limit, or SETTLE_MAX
+        seconds from t0. A status read that times out counts as still there."""
+        while time.time() - t0 < SETTLE_MAX and self.used > limit:
+            st = self.proc_status(pid)
+            if st is None or isinstance(st, dict) and st["state"] == "Z":
+                return
+            time.sleep(0.2)
+
+    def wait_released(self, limit, t0):
+        """Until the charge has stopped falling for 0.5 s or is under the limit, or SETTLE_MAX seconds from t0."""
+        low, t_low = self.used, time.time()
+        while time.time() - t0 < SETTLE_MAX and self.used > limit and time.time() - t_low < 0.5:
+            time.sleep(POLL_SEC)
+            if self.used < low - (1 << 20):
+                low, t_low = self.used, time.time()
 
     def backstop(self, used, limit, t):
         """Past the hard line: the busiest process (hard_kill), and past HARD_GRACE seconds there the whole sandbox
@@ -310,12 +413,6 @@ def main():
             s.backstop(used, limit, time.time())
             if s.busy:
                 continue
-            if s.wait:
-                t0, u0, vr = s.wait
-                if used <= limit or used <= u0 - vr // 2 or time.time() - t0 > 2:
-                    s.wait = None
-                else:
-                    continue
             if used > limit:
                 s.busy = True
                 threading.Thread(target=s.oom_kill, args=(used, limit), daemon=True).start()
