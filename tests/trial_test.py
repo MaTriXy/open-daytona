@@ -205,6 +205,24 @@ try:
           db("SELECT COUNT(*) FROM keys WHERE revoked IS NULL")[0][0] == 4)
     st, body, _ = http_call(f_port, "GET", "/api/sandbox")
     check("no_key_401_says_sign_in", st == 401 and "/login" in body["message"], body)
+    browser = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    for path in ("/api", "/api/v2"):
+        st, _, h = http_call(f_port, "GET", path, headers={"Accept": browser})
+        check("browser_on_%s_sent_home" % path.strip("/").replace("/", "_"),
+              st == 302 and h.get("Location") == "http://127.0.0.1:%d/?from=api" % f_port, (st, h.get("Location")))
+    for name, hdrs in [("sdk_accept", {"Accept": "*/*"}), ("json_accept", {"Accept": "application/json"}),
+                       ("no_accept", {}), ("html_with_auth", {"Accept": browser, "Authorization": "Bearer odt_x"})]:
+        st, body, _ = http_call(f_port, "GET", "/api", headers=hdrs)
+        check("api_root_%s_keeps_401" % name, st == 401 and "/login" in body.get("message", ""), (st, body))
+    st, _, _ = http_call(f_port, "GET", "/api/sandbox", headers={"Accept": browser})
+    check("browser_on_other_api_path_keeps_401", st == 401, st)
+    st, page, _ = http_call(f_port, "GET", "/?from=api")
+    check("home_from_api_note", st == 200 and "You opened the API address" in page and "DAYTONA_API_URL" in page, st)
+    st, page, _ = http_call(f_port, "GET", "/")
+    check("home_plain_no_note", st == 200 and "You opened the API address" not in page, st)
+    check("home_og_tags", all(t in page for t in ('property="og:title"', 'property="og:description"',
+                                                  'property="og:image" content="https://zhifei.li/open-daytona/'
+                                                  'assets/social-preview.png"')), page[:400])
     old_bob = bob
     _, bob = sign_in(f_port, "bob")
     st, _, _ = api(old_bob, "GET", "/api/sandbox")

@@ -32,6 +32,10 @@ leaves it.
 
 - The front accepts only the Daytona API calls the SDKs make, listed in docs/daytona-compat.md, and forwards them to
   the trial gateway with the pool token. The pool's own `/v1` API is not reachable through it.
+- A browser that opens `/api` or `/api/v2` itself (a GET with no `Authorization` header whose `Accept` ranks
+  `text/html` above JSON, as when someone clicks the `DAYTONA_API_URL` value in a post) is redirected to
+  `/?from=api`, where the home page explains that address is for the SDK. Every other request there, SDK calls
+  included, gets the API's answer.
 - Each user's key is a random string shown once after GitHub sign-in; the front stores its SHA-256 only, in a SQLite
   database (`<data_dir>/trial.db`) that also holds the usage counters and the audit log.
 - The daemons run with `--net-mode egress`, so the network limits hold below the sandbox whatever a request asks

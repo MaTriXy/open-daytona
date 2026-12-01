@@ -551,10 +551,38 @@ def rewrite(obj, user, toolbox_url, owned_only=False):
 
 # ---------------------------------------------------------------- HTTP
 
+class ToHome(Exception):
+    pass
+
+
+def prefers_html(accept):
+    """True when an Accept header ranks text/html above JSON, as a browser's does; an SDK's (*/* or JSON) does not."""
+    q = {}
+    for part in (accept or "").split(","):
+        bits = [b.strip() for b in part.split(";")]
+        w = 1.0
+        for b in bits[1:]:
+            if b.startswith("q="):
+                try:
+                    w = float(b[2:])
+                except ValueError:
+                    w = 0.0
+        q[bits[0].lower()] = w
+    html_q = q.get("text/html", 0.0)
+    json_q = q.get("application/json", q.get("application/*", q.get("*/*", 0.0)))
+    return html_q > json_q
+
+
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>open-daytona trial</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;
+<title>open-daytona trial</title>
+<meta name="description" content="%(desc)s"><meta property="og:type" content="website">
+<meta property="og:title" content="open-daytona trial"><meta property="og:description" content="%(desc)s">
+<meta property="og:image" content="%(img)s"><meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="%(img)s"><style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;
 padding:0 1rem}pre{background:#f4f4f4;padding:.8rem;overflow-x:auto}td{padding:.1rem .8rem .1rem 0}</style></head>
-<body>%s</body></html>"""
+<body>%%s</body></html>""" % {
+    "desc": "Free sandboxes for the unmodified Daytona Python SDK: sign in with GitHub to get a trial key.",
+    "img": "https://zhifei.li/open-daytona/assets/social-preview.png"}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -595,7 +623,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cfg["user_concurrent"], cfg["user_per_day"], cfg["user_exec_sec_per_day"] // 60,
                     cfg["new_images_per_day"])),
                 ("network", "package hosts only (PyPI, Debian/Ubuntu, npm, GitHub, Hugging Face)")])
-            body = ("<h1>open-daytona trial</h1><p>Try <a href='https://github.com/andylizf/open-daytona'>open-daytona"
+            base = html.escape(cfg["public_url"].rstrip("/"))
+            note = ("<p style='background:#fff6d6;padding:.6rem .8rem'>You opened the API address in a browser. "
+                    "<code>%s/api</code> (or <code>%s/api/v2</code> for SDK 2.x) is the value for "
+                    "<code>DAYTONA_API_URL</code> (<code>DAYTONA_V2_API_URL</code>); the SDK talks to it, not a "
+                    "browser. Sign in below to get a key.</p>" % (base, base)
+                    if "from=api" in u.query.split("&") else "")
+            body = (note + "<h1>open-daytona trial</h1><p>Try <a href='https://github.com/andylizf/open-daytona'>open-daytona"
                     "</a> with the unmodified <code>daytona</code> Python SDK. Sign in with GitHub to get a key.</p>"
                     "<p><a href='/login'>Sign in with GitHub</a></p><table>%s</table>"
                     "<p>Not affiliated with or endorsed by Daytona Platforms, Inc.</p>") % rows
@@ -688,6 +722,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         rec = {"method": method, "path": u.path[:300], "ip": self.client_ip()}
         user = None
         try:
+            if method == "GET" and u.path in ("/api", "/api/v2") and "Authorization" not in self.headers \
+                    and prefers_html(self.headers.get("Accept")):
+                # a browser that followed the DAYTONA_API_URL value (linkified in posts): send it to the home page
+                raise ToHome()
             if F.killed():
                 raise Reject(503, "the open-daytona trial is paused; try again later")
             if self.headers.get("Transfer-Encoding"):
@@ -720,6 +758,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             st, ct, data, extra = self.route(method, v2, parts, u, body, user, rec)
             if st >= 400:
                 data = redact(data, F.redact)
+        except ToHome:
+            st, ct, data = 302, "text/plain", b""
+            extra = {"headers": {"Location": cfg["public_url"].rstrip("/") + "/?from=api"}}
+            rec["note"] = "browser sent to the home page"
         except Reject as e:
             st, ct, data, extra = e.status, "application/json", json.dumps(envelope(v2, e.status, str(e))).encode(), {}
             rec["note"] = str(e)[:300]
@@ -731,7 +773,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             extra["upgrade"](self)
             data = b""
         else:
-            self._send(st, data, ct)
+            self._send(st, data, ct, extra.get("headers"))
         cmd = rec.pop("cmd", None)
         F.db.q("INSERT INTO audit (t, gh_id, login, ip, method, path, sid, image, status, req_bytes, resp_bytes, secs, "
                "cmd_bytes, cmd, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
