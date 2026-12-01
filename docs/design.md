@@ -160,8 +160,22 @@ kernel OOM killer:
   sandbox lost with cause oom.
 
 Because the limit is polled, a fast allocator can overshoot by about 8% before the kill lands. Page cache is not
-counted. Fork-heavy work takes more memory under gVisor than under Linux (26 forked workers: 4.5 GB against 1.6 GB),
-so such a task can be killed here while it fits elsewhere. `set_mem_limit.sh` changes the factor or turns the limit
+counted.
+
+Forked workers. Upstream gVisor breaks copy-on-write by copying the 2 MiB-aligned range around a written page, to
+save faults. After `fork()`, a child that writes a little of a large inherited heap (CPython does, updating reference
+counts as it reads objects) then holds a near-full copy of it, where Linux copies 4 KiB pages. The default x86_64 runsc
+carries `patches/cow-break-page-granular.patch`, which copies only the pages written. Measured on one node (Xeon Gold
+5220R), committed sandbox memory against summed PSS natively:
+
+| | Linux | upstream gVisor | patched |
+|---|---|---|---|
+| 512 MiB heap, 8 children each writing one byte per 64 KiB | 773 MB | 4,681 MB | 810 MB |
+| Terminal-Bench 2.0 `count-dataset-tokens`, its reference solution with 24 worker processes (declared limit 2 GB) | 897 MB | 4,423 MB | 830 MB |
+
+The cost is a fault per written page: with 8 children writing every page of a 512 MiB inherited heap, their writes
+took 14.5 s patched against 3.5 s upstream and 1.7 s natively; `count-dataset-tokens` ran in 23.5 s and 23.8 s
+patched against 19.6 s and 19.7 s upstream. `install_runsc.sh --upstream` keeps upstream's behaviour. `set_mem_limit.sh` changes the factor or turns the limit
 off on running pilots.
 
 Typical charge per sandbox under RL rollouts: about 40 MB for an idle agent at a shell prompt with tmux, 1–2 GB

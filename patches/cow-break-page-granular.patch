@@ -1,0 +1,20 @@
+--- a/pkg/sentry/mm/pma.go
++++ b/pkg/sentry/mm/pma.go
+@@ -460,9 +460,14 @@
+ 						}
+ 						copyAR = pseg.Range().Intersect(stackMaskAR)
+ 					} else {
+-						// Hugepage-align the range to be copied, for the same
+-						// reasons as for private anonymous allocations.
+-						copyAR = pseg.Range().Intersect(hugeMaskAR)
++						// Copy only the pages required, as Linux does. Copying
++						// the hugepage-aligned range around them saves faults,
++						// but after fork(2) every such break commits up to 2
++						// MiB that parent and child could have kept sharing: a
++						// process forking N workers that each write a little
++						// of a large inherited heap (refcounts in CPython)
++						// holds close to N copies of it, where Linux holds one.
++						copyAR = pseg.Range().Intersect(ar)
+ 					}
+ 					// Get internal mappings from the pma to copy from.
+ 					ims, err := pseg.getInternalMappingsLocked(copyAR)

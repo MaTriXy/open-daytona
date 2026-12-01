@@ -1,10 +1,12 @@
 #!/bin/bash
 # Build the runsc that sbxd/install_runsc.sh installs by default: gVisor release-20261116.0 (its first commit on the
-# `go` branch, a plain Go module with generated files checked in, built with `go build`, no Bazel) plus
-# patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062.
+# `go` branch, a plain Go module with generated files checked in, built with `go build`, no Bazel) plus two patches:
+# patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062, and
+# patches/cow-break-page-granular.patch, which copies only the written pages on a copy-on-write break, as Linux does
+# (upstream copies the 2 MiB around them, so forked workers hold far more memory than under Linux; docs/design.md).
 #
 # Output: dist/runsc-<label>-<arch>.tar.gz holding runsc and gvisor-bin/ in the layout of gVisor's own release tarball:
-# runsc and its Go sidecars (gvisor_sentry, which carries the fix, runsc-netgofer, runsc-metric-server,
+# runsc and its Go sidecars (gvisor_sentry, which carries the patches, runsc-netgofer, runsc-metric-server,
 # checkpointgofer) built here, and the C sidecars taken unchanged from the upstream release tarball for that arch
 # (checked against its published sha512). Two builds from the same inputs give the same binaries.
 #
@@ -24,15 +26,15 @@ commit=aab1e89c78fd72456df0b34dd5f38f4d21cea0b7   # go branch: "Merge release-20
 release=20261116.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261116.0-devpts-isig1
-patch=$root/patches/devpts-isig-pending-line.patch
-patch_sha256=d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
+label=release-20261116.0-devpts-isig1-cow1
+patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
+cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933"
 work=$root/tmp/runsc-build
 src=$work/gvisor
 stage=$work/stage-$arch
 dist=$root/dist
 
-echo "$patch_sha256  $patch" | sha256sum -c -
+for p in $patches; do echo "${p#*:}  $root/patches/${p%%:*}" | sha256sum -c -; done
 mkdir -p "$work" "$dist"
 if [ ! -d "$src/.git" ]; then
   git init -q "$src"
@@ -42,7 +44,7 @@ git -C "$src" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$src" fetch 
 git -C "$src" checkout -q --detach "$commit"
 git -C "$src" reset -q --hard "$commit"
 git -C "$src" clean -q -fdx
-git -C "$src" apply "$patch"
+for p in $patches; do git -C "$src" apply "$root/patches/${p%%:*}"; done
 
 rm -rf "$stage"; mkdir -p "$stage/gvisor-bin"
 # the C sidecars, from the upstream release tarball for this arch

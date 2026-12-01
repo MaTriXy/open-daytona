@@ -30,8 +30,8 @@ why.
 | `client/`, `examples/` | standard-library client, asyncio adapter for RL harnesses | the module docstrings |
 | `slurm/` | pilot job, plan/start/stop/reload scripts, autoscaler, site config example, optional relay | [`slurm/open-daytona.env.example`](slurm/open-daytona.env.example), [`docs/relay.md`](docs/relay.md) |
 | `replay/` | record and replay of agent episodes across sandbox backends | [`replay/README.md`](replay/README.md) |
-| `patches/`, `scripts/` | the gVisor patch the default runsc carries, and its build script | `sbxd/install_runsc.sh` header |
-| `tests/` | `smoke_local.sh` (one node), `daytona_sdk_test.py`, `admission_test.py`, `memenforce_test.py` (memory limit's backstop, no sandbox needed), `image_key_test.py` (image keys with `--image-key-extra`, daemon and gateway alike), `copy_traces_test.py` (trace packing and its fallback directory), `autoscale_test.py`, `drain_test.py`, `list_dedup_test.py`, `last_activity_test.py`, `pull_retry_test.py` (the image pull's retry, no network needed), `trial_caps_test.py` | each file's header |
+| `patches/`, `scripts/` | the gVisor patches the default runsc carries, and its build script | `sbxd/install_runsc.sh` header |
+| `tests/` | `smoke_local.sh` (one node), `daytona_sdk_test.py`, `admission_test.py`, `memenforce_test.py` (memory limit's backstop, no sandbox needed), `image_key_test.py` (image keys with `--image-key-extra`, daemon and gateway alike), `copy_traces_test.py` (trace packing and its fallback directory), `autoscale_test.py`, `drain_test.py`, `list_dedup_test.py`, `last_activity_test.py`, `pull_retry_test.py` (the image pull's retry, no network needed), `fork_memory_test.py` (forked workers' memory, against a running daemon), `trial_caps_test.py` | each file's header |
 | `docs/assets/` | the README's figures; `src/render_assets.py` draws them | |
 | `site/` | the project page (static HTML) | |
 | `skills/` | agent skills (section 4) | [`skills/README.md`](skills/README.md) |

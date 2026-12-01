@@ -20,8 +20,11 @@ it gets up to 4 cores when they are idle. Admission keeps the pool at no fewer t
 
 ## Memory limit is polled
 
-The polling memory limit can overshoot by about 8% before the kill lands. Fork-heavy work also takes more memory
-under gVisor than under Linux, so such a task can be killed here while it fits elsewhere.
+The polling memory limit can overshoot by about 8% before the kill lands. Fork-heavy work held several times its
+Linux memory under upstream gVisor, which copies 2 MiB on every copy-on-write break; the default x86_64 runsc copies
+only the written pages, as Linux does, and holds forked workers to about their Linux memory, at the cost of more page
+faults when children write most of what they inherited ([design](design.md#memory)). With `--upstream`, and always on
+aarch64, the gap remains.
 
 ## Dockerfile coverage
 
@@ -37,7 +40,7 @@ C-c behind an unread terminal line: upstream gVisor raises no SIGINT for C-c onc
 unread on a tty (keys sent to a tmux pane while a command runs). The fix is proposed as
 [gvisor/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062). Until gVisor merges it, `install_runsc.sh`
 installs a runsc built with it on x86_64
-([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261116.0-devpts-isig1); rebuild with
+([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261116.0-devpts-isig1-cow1); rebuild with
 `scripts/build_runsc_patched.sh`). With `--upstream`, and always on aarch64, the gap remains; from an exec,
 `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground process group works around it.
 

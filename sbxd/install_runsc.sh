@@ -2,12 +2,14 @@
 # Install gVisor (runsc and its helpers in gvisor-bin/) and a static busybox for the image builder into <dest>/bin
 # (default: the repository root).
 #
-# By default on x86_64, runsc comes from this repository's GitHub release: gVisor release-20261116.0 plus the devpts
-# fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal can
-# raise no SIGINT; docs/known-gaps.md). scripts/build_runsc_patched.sh rebuilds it byte for byte; the tarball's sha256
-# is pinned below and every file in it is checked against the FILES.sha256 it carries. --upstream (or
-# SBX_RUNSC_UPSTREAM=1) installs gVisor's own release from its bucket instead, checked against its sha512 file. There
-# is no patched aarch64 build (see scripts/build_runsc_patched.sh), so aarch64 always gets upstream.
+# By default on x86_64, runsc comes from this repository's GitHub release: gVisor release-20261116.0 plus two patches,
+# the devpts fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal
+# can raise no SIGINT; docs/known-gaps.md) and patches/cow-break-page-granular.patch (without it, forked workers hold
+# several times the memory they hold under Linux; docs/design.md, "Memory"). scripts/build_runsc_patched.sh rebuilds it
+# byte for byte; the tarball's sha256 is pinned below and every file in it is checked against the FILES.sha256 it
+# carries. --upstream (or SBX_RUNSC_UPSTREAM=1) installs gVisor's own release from its bucket instead, checked against
+# its sha512 file. There is no patched aarch64 build (see scripts/build_runsc_patched.sh), so aarch64 always gets
+# upstream.
 #
 # busybox: x86_64 gets busybox.net's static build (pinned sha256); on other architectures give BUSYBOX_URL and
 # BUSYBOX_SHA256, or BUSYBOX_PATH (a static busybox already on disk, e.g. from a busybox-static package).
@@ -29,9 +31,9 @@ case "$ARCH" in
     fi ;;
   *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1 ;;
 esac
-LABEL=release-20261116.0-devpts-isig1
-PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261116.0-devpts-isig1/runsc-$LABEL-amd64.tar.gz
-PATCHED_SHA256=bbcc2c417b1657e0528b2b59ff11c3e2d7dd144e2fe04c2283bf8a5361cfee45
+LABEL=release-20261116.0-devpts-isig1-cow1
+PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261116.0-devpts-isig1-cow1/runsc-$LABEL-amd64.tar.gz
+PATCHED_SHA256=6eeae7e58bc50e97888bad16abee0113fe8d0626bdeb362471b497b3adb78750
 if [ "$ARCH" = x86_64 ]; then
   BUSYBOX_URL=${BUSYBOX_URL:-https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox}
   BUSYBOX_SHA256=${BUSYBOX_SHA256:-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}
