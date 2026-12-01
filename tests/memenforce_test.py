@@ -401,15 +401,31 @@ s.used = 360 << 20
 s.snapshot(s.used, me.GB)
 check("snapshot_judged_at_the_limit", s.snap and s.snap[1] and s.snap[1][0] == 18, s.snap)
 
-# dd has exited but its memory is still charged; a shell just started (C 99, 0 s of CPU) is never read: it cannot
-# have written 1 GB, so it is not blamed, and nothing is killed
+# dd has exited and its memory, still charged, is being released (the charge falls); a shell just started (C 99) is
+# never read: it is not blamed for that memory, and nothing is killed
 procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 21: ("timeout", 1000, None, 0.1, LATE)}
 s, sim = simbox("released-not-new", procs)
 S = sim()
 S["procs"]["21"]["c"], S["procs"]["21"]["cpu"], S["procs"]["21"]["stalled"] = 99, "0s", True
 json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+now = time.time()
+s.hist.extend([(now - 0.3, 1500 << 20), (now - 0.2, 1450 << 20), (now - 0.1, 1420 << 20), (now, 1400 << 20)])
 s.used = 1400 << 20
-check("new_process_not_blamed_for_released_memory", s.choose_victim(me.GB) is None)
+check("new_process_not_blamed_for_released_memory", not s.charge_rising() and s.choose_victim(me.GB) is None)
+
+# a process writing fresh memory by page faults (python's b'x' * (6 << 30)): C 95, but TIME only 30 ms, as gVisor
+# charges no fault time to it; never read, the charge rising: a snapshot names it (one judging CPU time named nobody)
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 24: ("python3", 1500 << 10, None, 0.1, LATE)}
+s, sim = simbox("fault-allocator", procs)
+S = sim()
+S["procs"]["24"]["c"], S["procs"]["24"]["cpu"], S["procs"]["24"]["stalled"] = 95, "30ms", True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+now = time.time()
+s.hist.extend([(now - 0.3, 1200 << 20), (now - 0.2, 1500 << 20), (now - 0.1, 1800 << 20), (now, 2100 << 20)])
+s.used = 2100 << 20
+s.snapshot(s.used, 4 * me.GB)
+check("fault_allocator_named_by_snapshot", s.snap and s.snap[1] and s.snap[1][0] == 24
+      and s.snap[1][1]["state"] == "estimated", s.snap)
 
 # a running allocator read long ago (census: 50 MB) and an idle 300 MB holder: the allocator's old VmRSS is stale, so
 # it counts as never read and holds the rest (~700 MB), more than the holder: it is the victim, as for the kernel

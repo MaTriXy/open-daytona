@@ -59,7 +59,7 @@ second), which sbxd reads for its records; events as JSON lines in --log.
 Control: <job dir>/mem_limit, "off" or a factor (read every 5 s).
 usage: memenforce.py --job-dir D --log F [--factor 1.0] [--rest-charge-mb 36] [--off]
 """
-import argparse, json, os, signal, subprocess, threading, time, traceback
+import argparse, collections, json, os, signal, subprocess, threading, time, traceback
 
 POLL_SEC = 0.05
 HARD_FACTOR, HARD_EXTRA = 1.5, 1 << 30
@@ -79,7 +79,7 @@ READ_FAST = 0.15  # longest wait for a process's status while choosing (a cluste
 READ_BUDGET = 0.2  # longest time for all status reads of one choice
 BUSY_C = 50  # `runsc ps` C (recent CPU %) at which a process counts as running
 HELD_SHARE = 0.5  # processes accounted for holding under this share of the limit: the charge is released memory
-MIN_CPU_PER_GB = 0.05  # CPU seconds a process needs at least to have written 1 GB (dd: ~0.6 s for 1 GB)
+RISE_WINDOW = 0.2  # the charge counts as rising when it is up over the last this many seconds
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--job-dir", required=True)
@@ -153,6 +153,7 @@ class Sb:
         self.known = {}  # pid -> its last status read (choose_victim)
         self.reads, self.reads_lock, self.killing = set(), threading.Lock(), False
         self.census_t = 0.0
+        self.hist = collections.deque(maxlen=32)  # (time, charge) of the main loop's last passes (charge_rising)
         self.timing = None  # (call, pid, seconds) of the last choice, logged with a kill that came to nothing
         self.written = None
         st = self.read_state()
@@ -259,8 +260,10 @@ class Sb:
         never read hold at most the rest of the charge between them:
           - the largest process read is the victim when that rest is no larger than it;
           - else the one never-read process, or of several the only one running (C >= BUSY_C), holds that rest and
-            is the victim (status "estimated"), if its CPU time could have written it (MIN_CPU_PER_GB): an allocator
-            that exited is not in `ps`, but its memory stays charged for a second or two;
+            is the victim (status "estimated"), if the charge is rising (charge_rising): an allocator that exited is
+            not in `ps`, but its memory stays charged for a second or two while it falls. (Not CPU time: a process
+            writing fresh memory shows C 94-99 but its TIME stays at 20-40 ms over 1.5 s of page faults, which
+            gVisor does not charge to the task; a check on TIME left every snapshot of such an allocator undecided.)
           - else `ps` is read again, up to three times 20 ms apart (C of a process just started settles), and at
             the limit (not in a snapshot, which must not stall) the running ones are read too (a parallel build:
             several running, none in a stalled call); still no verdict gives no victim, rather than a guess.
@@ -360,15 +363,24 @@ class Sb:
         rest = max(0, charge - (REST_CHARGE or 0) - held)
         if best and rest >> 10 <= best[1]["rss_kb"]:
             return best  # no process never read can be larger than the largest one read
-        # memory is charged once written, which takes CPU: a process whose CPU time could not have written the rest
-        # does not hold it (a shell just started while an exited allocator's memory is still being released)
-        able = [p for p in unknown if _cpu_secs(table[p]["Time"]) >= MIN_CPU_PER_GB * rest / GB]
+        # memory being written makes the charge rise; an exited allocator's, being released, makes it fall: then the
+        # rest is not held by a process never read (a shell just started), and nobody is blamed for it
+        able = unknown if self.charge_rising() else []
         busy = [p for p in able if table[p]["C"] >= BUSY_C]
         holder = able[0] if len(unknown) == 1 and able else busy[0] if len(busy) == 1 else None
         if holder is None:
             return "undecided"
         return (holder, {"rss_kb": rest >> 10, "adj": 0, "comm": table[holder]["Cmd"][:40], "state": "estimated"},
                 unread, held + rest)
+
+    def charge_rising(self):
+        """Whether the charge is up over the last RISE_WINDOW seconds (by more than 1 MiB); True with no reading that
+        old yet, as nothing shows memory being released."""
+        if not self.hist:
+            return True
+        t, now = self.hist[-1]
+        old = next((u for tt, u in self.hist if t - tt <= RISE_WINDOW), now)
+        return now > old + (1 << 20) or t - self.hist[0][0] < RISE_WINDOW
 
     def census(self):
         """Below SNAP_FRACTION, every CENSUS_SEC: `runsc ps` and a status read of each process not read yet (thread),
@@ -677,6 +689,7 @@ def main():
                         s.memfd = None  # gone or restarted: located again at the next scan
                         continue
                     s.used, s.peak = used, max(s.peak, used)
+                    s.hist.append((time.time(), used))
                     if off:
                         continue
                     limit = int(float(s.spec["memory_gb"]) * GB * factor)

@@ -201,8 +201,10 @@ kernel OOM killer:
 - A status read of a process inside one large system call on its memory blocks until that call ends, and the
   sandbox's other control calls wait behind it; `runsc ps` does not. So running processes (by `ps`'s CPU column) are
   not read at first; an idle one counts with its last status read. Memory that no process read accounts for is
-  given to the one running process never read whose CPU time could have written it, and with no such single process
-  nothing is killed rather than a guess.
+  given to the one running process never read while the charge is rising (a falling charge is an exited allocator's
+  memory being released), and with no such single process nothing is killed rather than a guess. CPU time cannot
+  tell: a process writing fresh memory by page faults shows 94-99% CPU in `ps` but almost no CPU time, since gVisor
+  does not charge fault handling to it.
 - After a kill it chooses no other victim until this one has exited and its memory has been released, as the kernel
   picks no new victim while one is still exiting. A SIGKILL lands only when the victim's current system call
   returns, so one large `read()` can keep filling memory for seconds after the kill.
