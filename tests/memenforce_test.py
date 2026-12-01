@@ -3,7 +3,9 @@
 sandbox stays past the hard line). runsc is a fake script here. For the OOM kill it is a simulated sandbox (SIM below)
 on a virtual clock, where a control call (ps, read, kill) costs 0.05 s and a `runsc exec` 3 s, as on a loaded or
 emulated host: an allocator that ends 1 s after the limit is crossed must still be the victim, and no second victim
-may be chosen while the first is still exiting, even when `runsc ps` or a status read answers late. The whole-sandbox
+may be chosen while the first is still exiting, even when `runsc ps` or a status read answers late. A fast allocator
+(dd ending 0.6 s after half the limit) must be killed from a snapshot with one `runsc kill`, and processes whose
+status reads stall are judged by what the others hold and by `ps`'s CPU columns, never by a guess at a bystander. The whole-sandbox
 kill is run against stand-in processes whose command lines look like a sandbox's runsc-sandbox and runsc-gofer (Linux
 only: it reads /proc). Needs no sandbox, no runsc and no root.
 usage: python3 tests/memenforce_test.py          Exit 0 only if every check passes.
@@ -75,7 +77,8 @@ check("cpu_secs", all(abs(x - y) <= 1e-12 * max(1, y) for x, y in zip(secs, [0, 
 # allocator finishing: outcome "exited"), or `dies` seconds after a SIGKILL (a kill lands when its system call
 # returns: outcome "killed"). `exec` kills the largest process at the end of its 3 s, as a scan script started in the
 # sandbox would. A process with `slow` > 0 answers a read of its status that many real seconds late once it has been
-# killed (a dying process's /proc read stalls on a loaded host).
+# killed, or always when `stalled` is set (a process inside one large system call on its memory). `ps` shows each
+# process's `c` (C, default 0) and `cpu` (TIME, default 5s).
 SIM = r"""
 import fcntl, json, os, sys, time
 state, args = sys.argv[1], sys.argv[2:]
@@ -98,13 +101,14 @@ with open(state + ".lock", "w") as lk:
     if args[0] == "ps":
         delay, S["ps_delay_once"] = S.get("ps_delay_once", 0), 0
         out = "UID PID PPID PGID C TTY STIME TIME CMD\n" + "".join(
-            "0 %d 0 1 0 ? 01:42 0s %s\n" % (k, p["comm"]) for k, p in sorted(live.items()))
+            "0 %d 0 1 %d ? 01:42 %s %s\n" % (k, p.get("c", 0), p.get("cpu", "5s"), p["comm"])
+            for k, p in sorted(live.items()))
     elif args[0] == "read":
         pid, f = int(args[2].split("/")[2]), args[2].split("/")[3]
         if pid not in live:
             rc, out = 1, "no such process"
         elif f == "status":
-            delay = live[pid]["slow"] if live[pid]["killed_at"] is not None else 0
+            delay = live[pid]["slow"] if live[pid]["killed_at"] is not None or live[pid].get("stalled") else 0
             out = "Name:\t%s\nState:\tS (sleeping)\nVmRSS:\t%d kB\n" % (live[pid]["comm"], live[pid]["rss_kb"])
         else:
             out = "%d\n" % live[pid]["adj"]
@@ -160,8 +164,10 @@ def call_cost():
 
 
 # a timeout several calls long, and a late answer twice that: slow on every host, never slow by accident
-SLOW_TIMEOUT = max(0.3, 4 * call_cost())
+SLOW_TIMEOUT = max(1.0, 8 * call_cost())  # 8 fake calls can start at once
 LATE = 2 * SLOW_TIMEOUT
+me.READ_FAST = SLOW_TIMEOUT  # a status read slower than this counts as unreadable
+me.READ_BUDGET = 20 * SLOW_TIMEOUT  # all reads of one choice: never the limit here unless a test sets it
 
 
 def outcomes(S):
@@ -251,6 +257,182 @@ me.READ_RETRY_TIMEOUT = retry_timeout
 S = sim()
 check("slow_kill_waited_for", S["kills"] == [15] and outcomes(S) == {"1": None, "3": None, "15": "killed"}
       and s.oom_kills == 1, (S["kills"], outcomes(S)))
+
+# fast allocator: dd's whole buffer shows in its VmRSS from the start, and it ends 0.6 s (virtual) after the charge
+# passes half the limit. A snapshot taken there (ps and 4 reads: calls 0-4) names it, and at the limit only
+# `runsc kill` is left (call 5): dd is killed. Choosing then instead (ps and the reads, 0.35 s) comes after dd's end.
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 15: ("dd", 1536 << 10, 0.6, 0.1)}
+s, sim = simbox("fast-alloc", procs)
+s.used = 600 << 20
+check("snapshot_wanted_past_fraction", s.want_snapshot(s.used, me.GB, 100.0))
+s.snapshot(s.used, me.GB)
+s.used, s.busy = 1100 << 20, True
+s.oom_kill(1100 << 20, me.GB)
+S = sim()
+check("fast_allocator_killed_from_snapshot", S["kills"] == [15] and outcomes(S)["15"] == "killed"
+      and outcomes(S)["3"] is None and S["calls"][5] == "kill", (S["kills"], outcomes(S), S["calls"][:7]))
+s, sim = simbox("fast-alloc-nosnap", procs)
+for _ in range(7):  # the same virtual time as the snapshot above, spent elsewhere
+    s.runsc("ps", s.spec["cid"])
+s.used, s.busy = 1100 << 20, True
+s.oom_kill(1100 << 20, me.GB)
+S = sim()
+check("fast_allocator_missed_without_snapshot", S["kills"] == [] and outcomes(S)["15"] == "exited",
+      (S["kills"], outcomes(S)))
+
+# the snapshot's process has gone since: the victim is chosen at the limit, the guard included
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 15: ("dd", 1536 << 10, None, 0.1),
+         16: ("dd2", 1100 << 10, None, 0.1)}
+s, sim = simbox("snap-gone", procs)
+s.snapshot(600 << 20, me.GB)
+S = sim()
+S["procs"]["15"]["outcome"] = "exited"
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used, s.busy = 1100 << 20, True
+s.oom_kill(1100 << 20, me.GB)
+check("snapshot_gone_chooses_again", sim()["kills"] == [16] and outcomes(sim())["3"] is None, (sim()["kills"]))
+
+# when snapshots are taken: none under SNAP_FRACTION of the limit; SNAP_SLOW apart while the charge is flat;
+# SNAP_FAST apart while it climbs; none while one is being taken
+s, sim = simbox("snap-when", {1: ("sh", 4000, None, 0.1)})
+G = me.GB
+s.snap_used, s.snap_t = 600 << 20, 100.0
+check("snap_none_under_fraction", not s.want_snapshot(int(me.SNAP_FRACTION * G) - 1, G, 200.0))
+check("snap_flat_waits_slow", not s.want_snapshot(610 << 20, G, 100.0 + me.SNAP_SLOW - 0.1)
+      and s.want_snapshot(610 << 20, G, 100.0 + me.SNAP_SLOW + 1e-6))
+rise = (600 << 20) + int(me.SNAP_RISE * G) + (1 << 20)
+check("snap_climbing_fast", not s.want_snapshot(rise, G, 100.0 + me.SNAP_FAST / 2)
+      and s.want_snapshot(rise, G, 100.0 + me.SNAP_FAST + 1e-6))
+s.snap_busy = True
+check("snap_one_at_a_time", not s.want_snapshot(rise, G, 200.0))
+
+# dd's status never answers within READ_FAST (it is inside its one large read()): the charge the readable processes
+# do not explain is its estimated VmRSS, so it is the victim, without waiting for its read
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 15: ("dd", 1536 << 10, None, 0.1, LATE)}
+s, sim = simbox("stalled", procs)
+S = sim()
+S["procs"]["15"]["stalled"] = True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used, s.busy = 1100 << 20, True
+v = s.choose_victim(me.GB)
+check("stalled_allocator_estimated", v and v[0] == 15 and v[1]["state"] == "estimated" and v[2] == [15]
+      and v[1]["rss_kb"] > 1000 << 10, v)
+s.oom_kill(1100 << 20, me.GB)
+check("stalled_allocator_killed", sim()["kills"] == [15] and outcomes(sim())["3"] is None, sim()["kills"])
+
+# every status read stalls (the whole sandbox is busy): processes read before count with their last status, and the
+# one never read (dd, which started since) holds the rest; the sleeping bystander is never the victim
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1, LATE), 15: ("dd", 1536 << 10, None, 0.1, LATE)}
+s, sim = simbox("all-stalled", procs)
+s.known = {3: {"rss_kb": 2600, "adj": 0, "comm": "sleep", "state": "S"}}  # read by an earlier snapshot
+S = sim()
+for k in ("3", "15"):
+    S["procs"][k]["stalled"] = True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used, s.busy = 1100 << 20, True
+s.oom_kill(1100 << 20, me.GB)
+check("all_stalled_unknown_one_killed", sim()["kills"] == [15] and outcomes(sim())["3"] is None, sim()["kills"])
+
+# two processes never read and both stalled: neither is guessed at, so nothing is killed on a guess
+s, sim = simbox("two-unknown", procs)
+S = sim()
+for k in ("3", "15"):
+    S["procs"][k]["stalled"] = True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used, s.busy = 1100 << 20, True
+v = s.choose_victim(me.GB)
+check("two_unknown_no_guess", v is None or v[0] not in (3, 15), v)
+
+# dd started with its shells (timeout, bash), none of them read yet, and every read stalls: of the three never read,
+# only dd is running (C 98 in `ps`), so it holds the rest and is the victim; the shells (C 0-1) are not guessed at
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1, LATE), 13: ("timeout", 1000, None, 0.1, LATE),
+         14: ("bash", 3000, None, 0.1, LATE), 18: ("dd", 1536 << 10, None, 0.1, LATE)}
+s, sim = simbox("busy-unknown", procs)
+s.known = {3: {"rss_kb": 2600, "adj": 0, "comm": "sleep", "state": "S"}}
+S = sim()
+for k, c in (("3", 0), ("13", 0), ("14", 1), ("18", 98)):
+    S["procs"][k]["stalled"], S["procs"][k]["c"] = True, c
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used, s.busy = 1100 << 20, True
+s.oom_kill(1100 << 20, me.GB)
+check("busy_unknown_killed", sim()["kills"] == [18] and outcomes(sim())["3"] is None, sim()["kills"])
+S = sim()
+S["procs"]["14"]["c"] = 90  # two running and never read: no verdict
+for k in ("18",):
+    S["procs"][k]["killed_at"], S["procs"][k]["outcome"] = None, None
+S["kills"] = []
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.known = {3: {"rss_kb": 2600, "adj": 0, "comm": "sleep", "state": "S"}}
+check("two_busy_unknown_no_guess", s.choose_victim(me.GB) is None)
+
+# a running process (C 98) is not read when the others decide it: reading its status would block behind its call
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 14: ("bash", 3000, None, 0.1),
+         18: ("dd", 1536 << 10, None, 0.1)}
+s, sim = simbox("busy-not-read", procs)
+S = sim()
+S["procs"]["18"]["c"] = 98
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 1100 << 20
+v = s.choose_victim(me.GB)
+check("running_process_not_read", v and v[0] == 18 and v[1]["state"] == "estimated"
+      and sim()["calls"].count("read") == 4, (v and v[:2], sim()["calls"]))
+
+# a snapshot with two running processes never read leaves them unread (no verdict) rather than stall on them
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 14: ("bash", 3000, None, 0.1),
+         18: ("dd", 1536 << 10, None, 0.1)}
+s, sim = simbox("snap-undecided", procs)
+S = sim()
+S["procs"]["14"]["c"], S["procs"]["18"]["c"] = 90, 98
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 400 << 20
+s.snapshot(s.used, me.GB)
+S = sim()
+check("snapshot_undecided_reads_no_running", s.snap and s.snap[1] is None and S["calls"].count("read") == 2,
+      (s.snap, S["calls"]))
+
+# a snapshot below the limit judges as if at the limit: an idle 300 MB process does not outweigh a running process
+# never read, which may hold the other 700 MB by the time the snapshot is used
+procs = {1: ("sh", 4000, None, 0.1), 3: ("holder", 300 << 10, None, 0.1), 18: ("alloc", 50 << 10, None, 0.1)}
+s, sim = simbox("snap-at-limit", procs)
+S = sim()
+S["procs"]["18"]["c"] = 98
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 360 << 20
+s.snapshot(s.used, me.GB)
+check("snapshot_judged_at_the_limit", s.snap and s.snap[1] and s.snap[1][0] == 18, s.snap)
+
+# dd has exited but its memory is still charged; a shell just started (C 99, 0 s of CPU) is never read: it cannot
+# have written 1 GB, so it is not blamed, and nothing is killed
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 21: ("timeout", 1000, None, 0.1, LATE)}
+s, sim = simbox("released-not-new", procs)
+S = sim()
+S["procs"]["21"]["c"], S["procs"]["21"]["cpu"], S["procs"]["21"]["stalled"] = 99, "0s", True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 1400 << 20
+check("new_process_not_blamed_for_released_memory", s.choose_victim(me.GB) is None)
+
+# a running allocator read long ago (census: 50 MB) and an idle 300 MB holder: the allocator's old VmRSS is stale, so
+# it counts as never read and holds the rest (~700 MB), more than the holder: it is the victim, as for the kernel
+procs = {1: ("sh", 4000, None, 0.1), 3: ("holder", 300 << 10, None, 0.1), 18: ("alloc", 700 << 10, None, 0.1, LATE)}
+s, sim = simbox("stale-running", procs)
+s.known = {18: {"rss_kb": 50 << 10, "adj": 0, "comm": "alloc", "state": "S"}}
+S = sim()
+S["procs"]["18"]["c"], S["procs"]["18"]["stalled"] = 98, True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 1050 << 20
+v = s.choose_victim(me.GB)
+check("stale_running_counts_as_unknown", v and v[0] == 18 and v[1]["state"] == "estimated", v and v[:2])
+
+# a status read from before an exec (pid 20 was a shell, now dd) is not used for dd
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 20: ("dd", 1536 << 10, None, 0.1, LATE)}
+s, sim = simbox("exec-cache", procs)
+s.known = {20: {"rss_kb": 3000, "adj": 0, "comm": "bash", "state": "S"}}
+S = sim()
+S["procs"]["20"]["stalled"] = True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 1100 << 20
+v = s.choose_victim(me.GB)
+check("cache_not_used_across_exec", v and v[0] == 20 and v[1]["state"] == "estimated", v)
 
 # adj: oom_score_adj 1000 outweighs a larger RSS; -1000 is never taken; PID 1 never
 procs = {1: ("sh", 9 << 20, None, 0.1), 3: ("big", 900 << 10, None, 0.1), 4: ("adj", 100 << 10, None, 0.1),

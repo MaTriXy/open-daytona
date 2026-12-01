@@ -185,11 +185,18 @@ kernel OOM killer:
 - Every 50 ms it compares the sandbox's committed gVisor memory plus `--mem-rest-charge-mb` (36 MiB, what a
   cgroup-based sandbox is charged at rest) with the declared `memory` GiB.
 - Past the limit it SIGKILLs the process with the largest RSS, weighted by `oom_score_adj` as the kernel weighs it,
-  never PID 1 or a process with adj -1000. It chooses from the host with runsc control calls (`runsc ps`, then
-  `runsc read` of each process's `/proc/<pid>/status` and `oom_score_adj`, then `runsc kill --pid`), which take tens
-  of milliseconds. A scan run inside the sandbox with `runsc exec` takes 15-25 s to start on a loaded host, by when
-  an allocator may have finished and a bystander gets killed instead. The shell reports `Killed` and the exec returns
-  137; the sandbox and its other processes live on.
+  never PID 1 or a process with adj -1000, using runsc control calls from the host (`runsc ps`, `runsc read` of
+  `/proc/<pid>/status` and `oom_score_adj`, `runsc kill --pid`). A scan run inside the sandbox with `runsc exec` takes
+  15-25 s to start on a loaded host, by when an allocator may have finished and a bystander gets killed instead. The
+  shell reports `Killed` and the exec returns 137; the sandbox and its other processes live on.
+- The choice is made ahead: while a sandbox is above a quarter of its limit, it is redone every 0.1 s while the charge
+  climbs (2 s otherwise), so at the limit only `runsc kill` is left (~5 ms). dd writing 1.5 GiB at 1.4 GB/s leaves
+  about 0.35 s between a 1 GiB limit and its end.
+- A status read of a process inside one large system call on its memory blocks until that call ends, and the
+  sandbox's other control calls wait behind it; `runsc ps` does not. So running processes (by `ps`'s CPU column) are
+  not read at first; an idle one counts with its last status read. Memory that no process read accounts for is
+  given to the one running process never read whose CPU time could have written it, and with no such single process
+  nothing is killed rather than a guess.
 - After a kill it chooses no other victim until this one has exited and its memory has been released, as the kernel
   picks no new victim while one is still exiting. A SIGKILL lands only when the victim's current system call
   returns, so one large `read()` can keep filling memory for seconds after the kill.
