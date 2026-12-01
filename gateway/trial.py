@@ -871,6 +871,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise Reject(403, "stop and start are disabled on the trial (a stopped sandbox holds node disk); "
                                       "delete the sandbox and create a new one")
                 return fwd(path, body, timeout=1800)
+            if not v2 and sub == ["last-activity"] and method == "POST":
+                return fwd(path, body)  # sandbox.refresh_activity(), Harbor's keepalive; owner checked above
             if not v2 and sub == ["toolbox-proxy-url"] and method == "GET":
                 return 200, "application/json", json.dumps({"url": toolbox_url}).encode(), {}
             if not v2 and len(sub) == 2 and sub[0] in ("autostop", "autoarchive", "autodelete", "autopause", "ttl") \

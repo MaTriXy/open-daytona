@@ -361,6 +361,10 @@ try:
                       {"Content-Type": "multipart/form-data; boundary=" + bnd})
     check("upload_size_cap", st == 413 and "over the trial limit" in body["message"], (st, body))
 
+    # -------- keepalive (sandbox.refresh_activity(), which Harbor calls every minute)
+    st, body, _ = api(alice, "POST", "/api/sandbox/%s/last-activity" % a_id)
+    check("v0_last_activity_201", st == 201, (st, body))
+
     # -------- ownership
     _, b_sb, _ = v0_create(bob)
     b_id = b_sb["id"]
@@ -369,7 +373,8 @@ try:
                                ("v0_files", "GET", "/api/toolbox/%s/files/download?path=/etc/passwd" % a_id),
                                ("v2_get", "GET", "/api/v2/sandboxes/%s" % a2),
                                ("v2_delete", "DELETE", "/api/v2/sandboxes/%s" % a2),
-                               ("v2_exec", "POST", "/api/v2/toolbox/%s/processes" % a2)]:
+                               ("v2_exec", "POST", "/api/v2/toolbox/%s/processes" % a2),
+                               ("v0_last_activity", "POST", "/api/sandbox/%s/last-activity" % a_id)]:
         st, body, _ = api(bob, method, path, {"command": "id", "shellCommand": "id"})
         check("cross_user_%s_404" % name, st == 404, (st, body))
     check("cross_user_delete_left_it", any(s["labels"].get("open-daytona.qid") == a_id for s in fake_sandboxes()))
