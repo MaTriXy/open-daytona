@@ -127,18 +127,22 @@ The 11 tasks that did not pass:
   sandbox on the same node, and about 105 KB/s from other machines. At that rate the download takes 18 to 28
   minutes, and with the build before it the run outlasts the 1200 s agent timeout. On hosted Daytona the agent timed
   out the same way, with the download at 47%, arriving at 93 to 109 KB/s. open-daytona does not set the rate.
-- query-optimize passes on hosted Daytona and fails here, on the verifier's 900 s timeout: a real gap
-  ([known gaps](known-gaps.md#memory-mapping-churn-and-system-calls)). The verifier runs the task's unoptimized query
-  once, besides about 14 runs of the 5 s golden query and its own setup. On a pool node (Xeon Gold 5320, 2.2 GHz)
-  that query took 632 s natively and 823 s in a sandbox; the golden query took 4.85 s in both. On hosted Daytona the
-  whole verifier took 535 s and the golden query 0.86 s. Most of the time is the query on a 2.2 GHz core, which took 458 s on
-  a recent laptop CPU, and the sandbox adds about 30% to it, in the query's many small reads of its SQLite database:
-  a 4 KiB `pread` cost 5.7 to 6.8 µs in a sandbox against 2.2 µs natively, a system call 3.5 µs against 0.12 µs. No
-  runsc option tried here shortened it: on a fixed slice of the query (54 s natively and 80 s in a sandbox on one
-  node, 61 s and 79 s on another), a memory-backed overlay changed nothing (77.6 against 78.7 s), `--platform kvm`
-  was 5 to 6% slower (83.9 and 84.8 against 79.9 s), `--directfs=false` could not start a rootless sandbox and
-  `--file-access=shared` is refused with an overlay root ([design](design.md#platform)). The pool's Slurm
-  partitions define no node features, so pilots cannot be steered to faster CPUs short of naming nodes.
+- query-optimize passes on hosted Daytona, and here with `--platform auto` but not reliably under systrap: it
+  failed in this run on the verifier's 900 s timeout ([known gaps](known-gaps.md#memory-mapping-churn-and-system-calls)).
+  The verifier runs the task's unoptimized query once, besides about 14 runs of the golden query and its own setup.
+  On a pool node (Xeon Gold 5320, 2.2 GHz) that query took 632 s natively and the golden query 4.85 s; on hosted
+  Daytona the whole verifier took 535 s and the golden query 0.86 s. Most of the time is the query on a 2.2 GHz core,
+  which took 458 s on a recent laptop CPU; the sandbox adds to it on each of the query's millions of 4 KiB reads of
+  its SQLite database. The default runsc serves repeated reads of image files from its own mapping instead of a
+  host read each ([design](design.md#file-reads)): a fixed slice of the query took 70.2 s under systrap and 64.9 s
+  under kvm with it, 75.0 s and 98.2 s without it, against 57 s natively. On 2026-12-01, through unmodified Harbor (the same
+  commit, SDK and oracle agent) and this repository's gateway and daemons at `a54c73a`, six trials ran side by side on
+  one Gold 5320 node, two pilots on it: with `--platform auto`, which
+  chose kvm, 2 of 2 passed, the verifier taking 729 and 767 s; under systrap 1 of 2 passed (894 s; the other reached
+  900 s), and 0 of 2 with a runsc without the patch, also under systrap. A memory-backed overlay changed nothing (77.6 against 78.7 s on
+  the slice), `--directfs=false` could not start a rootless sandbox and `--file-access=shared` is refused with an
+  overlay root ([design](design.md#platform)). The pool's Slurm partitions define no node features, so pilots cannot
+  be steered to faster CPUs short of naming nodes.
 - schemelike-metacircular-eval passes on hosted Daytona and here depends on load. The test runs each case with a
   60 s limit, and one case runs a program through two layers of the metacircular evaluator. Under 24 trials at a
   time, 62 of the 63 cases passed and that case ran past 60 s. In a low-concurrency run on the same stack, with only this task

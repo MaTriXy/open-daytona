@@ -286,7 +286,8 @@ the wider set and every thread of its runsc processes is then narrowed with `sch
 choice: kvm where `/dev/kvm` works and the host is not a VM, else systrap). GPU sandboxes stay on systrap, which is
 what gVisor's GPU guide supports; `auto` does the same by itself. Both platforms keep the rootless model and gVisor's
 isolation; they differ in how the application's system calls and page faults reach the sentry. Measured with the
-same sandbox spec and binaries, the first five rows on a Xeon Gold 5320 node, the next three on a Xeon Gold 5220R
+same sandbox spec and binaries, the first five rows on Xeon Gold 5320 nodes (the two read rows with the default runsc,
+which reads image files through its own mapping: [File reads](#file-reads)), the next three on a Xeon Gold 5220R
 node:
 
 | | Linux | systrap | kvm |
@@ -294,17 +295,60 @@ node:
 | `getpid` | 0.12 µs | 3.5 to 3.7 µs | 0.55 µs |
 | map 16 KiB and unmap it, untouched | 2.9 to 3.1 µs | 33.7 to 39.4 µs | 7.8 to 8.4 µs |
 | first write to a fresh page (1 GiB) | 0.5 to 0.8 µs | 2.3 to 2.6 µs | 3.1 to 3.7 µs |
-| random 4 KiB `pread` of a 48 MB file in the image | 2.2 to 2.3 µs | 5.7 to 6.8 µs | 7.5 to 8.2 µs |
-| a fixed slice of a SQLite query that reads its database through a small page cache | 54.2 s | 79.9 s | 83.9, 84.8 s |
+| random 4 KiB `pread` of a 48 MB file in the image | 0.85 to 0.91 µs | 5.5, 5.6 µs | 2.1, 2.1 µs |
+| a fixed slice of a SQLite query that reads its database through a small page cache | 56.9, 57.2 s | 70.2 s | 64.9 s |
 | fork of a 512 MiB heap into 8 children, each writing one byte per 64 KiB | | 0.81, 0.83 s | 0.41, 0.43 s |
 | compiling the Python standard library | | 3.5, 3.7 s | 3.6, 3.9 s |
 | map, write and unmap 1 MiB blocks (per round) | | 693, 700 µs | 985, 1,038 µs |
 
 kvm makes system calls about 6x cheaper and fork twice as fast, and costs a quarter to a half more on first touches
-of new memory and on file reads. Which way a workload goes depends on its mix, so systrap stays the default; set
+of new memory. Which way a workload goes depends on its mix, so systrap stays the default; set
 `--platform auto` in `SBX_DAEMON_ARGS` on nodes with `/dev/kvm` for syscall-heavy work. A stopped sandbox restores
 under the daemon's current platform, and a checkpoint taken on the other platform has not been tested, so change it
 on a node without stopped sandboxes. Not run: a whole Terminal-Bench 2.0 or RL replay on kvm.
+
+## File reads
+
+An image's root filesystem is the read-only lower layer of each sandbox's overlay, and the sentry reads its files
+through host file descriptors. Upstream gVisor serves every `read` or `pread` of such a file with a host `preadv`: on
+top of intercepting the call, about 0.8 to 1 µs more per read under systrap, and about 6.7 µs under kvm, where each host
+system call leaves the guest. A program that reads a file in many small pieces pays it every time (SQLite reading its
+database through its default 2 MB page cache made about 4.7 million reads in the slice below).
+
+The default x86_64 runsc carries `patches/read-through-host-mapping.patch`. After 16 reads of a file on a read-only
+mount, later reads copy from the sentry's own shared mapping of that file's host descriptor, the mapping it already
+makes when the application maps the file, so they are served from the host's page cache without a system call. Files
+read fewer times (an import, a compiler reading its sources) keep the host read and cost no mapping. The mapping is
+made in 2 MiB chunks and kept until the file leaves the sentry's dentry cache, at most 2,048 chunks (4 GiB of address
+space) per sandbox; past that, reads go to the host again. It adds nothing to the sandbox's committed memory: the
+pages are the host's page cache, which is not counted. A shared mapping of the same file shows the same bytes as a
+host read; a read that faults on it (the host file shrank) falls back to the host read. The writable layer and other
+mounts are unchanged. The patch carries Go tests (content across chunk boundaries and to an unaligned end, chunks
+kept across the application's unmaps and released with the file, the bound) that `scripts/build_runsc_patched.sh`
+runs before building, and `tests/small_read_test.py` checks, against a running daemon, that a file of the image reads
+the same through `pread` in several block sizes, through `mmap` and from a copy, and that its random 4 KiB reads cost
+at most 1.08 times those of the copy in `/tmp` (sandbox memory): 1.28 and 1.34 without the patch, 0.97 to 1.04 with
+it.
+
+Measured on one Xeon Gold 5320 node, same sandbox spec and binaries, runsc without and with the patch:
+
+| | Linux | systrap, without | systrap, with | kvm, without | kvm, with |
+|---|---|---|---|---|---|
+| random 4 KiB `pread` of a 48 MB SQLite file in the image | 0.85 to 0.91 µs | 6.20, 6.24 µs | 5.48, 5.63 µs | 8.79, 8.82 µs | 2.08, 2.08 µs |
+| the same reads of its copy in `/tmp` | 1.09 to 1.13 µs | 5.33, 5.40 µs | 5.38, 5.56 µs | 2.10, 2.21 µs | 2.02, 2.12 µs |
+| a fixed slice of a SQLite query on that file (Terminal-Bench 2.0 `query-optimize`) | 56.9, 57.2 s | 75.0 s | 70.2 s | 98.2 s | 64.9 s |
+| reading that file whole in 64 KiB blocks | 8.5 to 9.5 ms | 13.8 to 14.0 ms | 9.7 to 10.5 ms | 16.1 to 16.7 ms | 6.0 to 6.2 ms |
+
+On other work (same node, systrap, two runs each way) it changed nothing measurable: reading up to 20,000 small files
+of the image once each took 273 to 280 ms without and 281 and 282 ms with it (warm, after a first run of 513 and
+531 ms); compiling the Python standard library 2.87 to 3.37 s either way; 8 forked children writing to a 512 MiB
+inherited heap 0.74 to 0.81 s, peaking at 811 MB, either way; mapping, writing and unmapping 16 KiB 37.7 to 41.3 µs
+either way; writing and syncing a 64 MiB file 49 to 58 ms either way.
+
+What remains is the interception itself. Under systrap a system call still costs 3.5 to 3.9 µs, which a CPU profile
+of the sentry during the reads puts in systrap's round trip to the stub that runs the application and in the Go
+scheduler's switch to and from the task's goroutine; the slice above ran 23% slower than natively under systrap and
+14% under kvm.
 
 ## Gateway
 

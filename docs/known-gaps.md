@@ -37,7 +37,9 @@ unmapping 16 KiB 34 to 39 µs against 3 µs. CPython recursing back and forth ac
 maps and unmaps that chunk on every crossing (529,000 times in one Terminal-Bench 2.0 case), which ran 2.6x to 2.9x
 slower than natively on two nodes. The default runsc's reuse of freed small pages brings that case to 2.3x to 2.6x,
 and with `--platform kvm` (on nodes with a usable `/dev/kvm`) to 1.7x ([design](design.md#platform)). Many small
-file reads (SQLite reading a database through a small page cache) add 30 to 50%, and kvm does not help them.
+file reads pay the interception on each call: a fixed slice of a SQLite query reading its database through a small
+page cache ran 23% slower than natively under systrap and 14% under kvm, with the default runsc serving repeated
+reads of image files from its own mapping instead of a host read per call ([design](design.md#file-reads)).
 
 ## Network throughput
 
@@ -58,7 +60,7 @@ C-c behind an unread terminal line: upstream gVisor raises no SIGINT for C-c onc
 unread on a tty (keys sent to a tmux pane while a command runs). The fix is proposed as
 [gvisor/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062). Until gVisor merges it, `install_runsc.sh`
 installs a runsc built with it on x86_64
-([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1-recyc1); rebuild with
+([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1-recyc1-mapr1); rebuild with
 `scripts/build_runsc_patched.sh`). With `--upstream`, and always on aarch64, the gap remains; from an exec,
 `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground process group works around it.
 
