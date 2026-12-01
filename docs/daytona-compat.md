@@ -69,8 +69,45 @@ uses the API key, and the tests pass that way.
 Harbor's Daytona environment, read from its source, makes these calls for a single-container task: create from an
 image or a Dockerfile, a session per command with async polling and separate stdout and stderr, file upload and
 download, file info and listing, list by labels, stop and delete, and every minute a keepalive that calls
-`refresh_activity()` and re-arms the TTL with `set_ttl()`. All are among the tested 0.x calls. Harbor itself
-was not run against this layer, and its SSH-access and network-settings calls are not supported.
+`refresh_activity()` and re-arms the TTL with `set_ttl()`. All are among the tested 0.x calls. Its SSH-access and
+network-settings calls are not supported.
+
+## Harbor on Terminal-Bench 2.0
+
+In November 2026, unmodified Harbor 0.27.0 (commit `cf4bd004`, with `daytona` 0.210.0 from its lock file) ran the
+89 tasks of Terminal-Bench 2.0 through the 0.x layer, 24 trials at a time, configured only with `DAYTONA_API_URL`
+and `DAYTONA_API_KEY`. The agent was Harbor's oracle agent, which runs each task's reference solution. 74 of the 89
+passed. The gateway was this repository's at `430aae7`. The node daemons were an earlier deployment of the daemon
+that `sbxd/sbxd.py` was split from, with the same `/v1` API but without stop and start; Harbor calls stop only when a
+delete is refused, and did not call it here. A rerun with this repository's daemons is pending.
+
+That gateway did not yet answer `refresh_activity()`: Harbor's keepalive got 501 on every call, logged it at debug
+level and carried on. The reruns below used `a439704`, which answers it, and their trial logs show no 501.
+
+The 15 tasks that did not pass:
+
+- 5 are the five that [results.md](results.md) lists as also failing on Daytona: build-cython-ext,
+  mcmc-sampling-stan, protein-assembly, qemu-alpine-ssh, qemu-startup.
+- 3 fail installing apt packages at versions the Debian and Ubuntu mirrors no longer serve: build-pmars and
+  rstan-to-pystan, whose reference solutions pin versions of `dpkg-dev` and `curl`, and make-doom-for-mips, whose
+  image carries outdated package lists. They would fail on any backend today; that is inferred and was not checked on
+  Daytona.
+- 6 trace to the pool, open-daytona or the machines it ran on, rather than to the task:
+  - count-dataset-tokens: its 24 worker processes reached the task's memory limit and were killed. Fork-heavy work
+    takes more memory under gVisor ([known gaps](known-gaps.md#memory-limit-is-polled)). A rerun failed the same way.
+  - caffe-cifar-10: the CIFAR-10 download ran at about 110 to 130 KB/s inside the sandbox and hit the 1200 s agent
+    timeout. Whether the pool's outbound network or gVisor's network stack set that rate was not separated. A rerun
+    failed the same way.
+  - query-optimize: the verifier's SQLite queries ran past its 900 s timeout. The cause is presumed to be gVisor's
+    file I/O or CPU cost and was not measured. A rerun failed the same way.
+  - schemelike-metacircular-eval: 2 test cases of the metacircular interpreter did not match the expected output;
+    the cause is not known. A rerun at 6 trials at a time failed the same way.
+  - portfolio-optimization: at 24 trials at a time the solution reached a 1.16x speedup where the test requires
+    1.2x ([known gaps](known-gaps.md#cpu-is-limited-by-core-pinning)). It passed in a rerun at 6 trials at a time.
+  - pytorch-model-recovery: pulling its image from Docker Hub failed with a broken pipe, and that run's daemon kept
+    the failure for 10 minutes instead of retrying. It passed in a rerun.
+- compile-compcert has no result: the way the test run was scheduled cut off every attempt before the task could
+  finish, and it can take up to its 2400 s agent timeout.
 
 ## How the harder parts work
 
