@@ -113,19 +113,153 @@ def now():
 # ---------------------------------------------------------------- logging
 
 class Log:
+    """The daemon's log: one line per event, appended with one write() of its own (unbuffered, so a line that fails is
+    gone instead of sitting in a buffer that grows while the disk stays full). A failed write (ENOSPC or EDQUOT on a
+    full or over-quota log filesystem, EIO) is dropped and counted, never raised: every background thread logs, and a
+    raise here once ended the reaper of every daemon whose log filesystem was over quota for two minutes. The first
+    line that lands after drops is `log_dropped lines=N`. -> whether the line was written."""
+
     def __init__(self, path):
-        self.f = open(path, "a", buffering=1) if path else sys.stderr
+        self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644) if path else 2
         self.lock = threading.Lock()
+        self.dropped = 0
+
+    def _write(self, data):
+        os.write(self.fd, data)
 
     def __call__(self, msg, **kv):
-        line = "[%s] %s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg,
-                               " ".join("%s=%s" % (k, json.dumps(v) if isinstance(v, (dict, list)) or
-                                                   (isinstance(v, str) and " " in v) else v) for k, v in kv.items()))
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            line = "[%s] %s %s" % (ts, msg, " ".join("%s=%s" % (k, json.dumps(v) if isinstance(v, (dict, list)) or
+                                                                (isinstance(v, str) and " " in v) else v)
+                                                     for k, v in kv.items()))
+        except Exception:
+            line = "[%s] %s (fields not loggable)" % (ts, msg)
         with self.lock:
-            self.f.write(line.rstrip() + "\n")
+            try:
+                if self.dropped:
+                    self._write(("[%s] log_dropped lines=%d\n" % (ts, self.dropped)).encode())
+                    self.dropped = 0
+                self._write((line.rstrip() + "\n").encode("utf-8", "replace"))
+                return True
+            except Exception:
+                self.dropped += 1
+                return False
 
 
 LOG = Log(None)
+
+
+class Threads:
+    """The daemon's long-lived background threads (reaper, sampler, publisher, enforcer, egress), each started by
+    start(), which runs it again if it ever returns or raises (`thread_died`, logged and printed to stderr, then
+    restarted after a backoff of up to 60 s). Inside each loop, error() records a failed step and logs it at most once a
+    minute per (thread, step), with the count of the ones not logged; done() marks an iteration finished, and clean
+    when nothing in it failed. /v1/health reports each one (report()), so a dead or stuck thread is visible: its
+    `alive`, the age of its last finished and last clean iteration, its errors, and `stale` when its last iteration is
+    older than max(5 periods, 120 s). A thread with no period (enforcer, egress: they wait on their child process)
+    reports its child instead."""
+    LOG_EVERY = 60
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.st = {}
+        self.logged = {}  # (thread, step) -> [time last logged, errors since not logged]
+
+    def start(self, name, fn, period=None):
+        self.st[name] = {"period": period, "started": now(), "last_loop": None, "last_ok": None, "errors": 0,
+                         "consecutive_errors": 0, "last_error": None, "last_error_t": None, "restarts": 0,
+                         "info": {}, "thread": None}
+        t = threading.Thread(target=self._supervise, args=(name, fn), name=name, daemon=True)
+        self.st[name]["thread"] = t
+        t.start()
+        return t
+
+    def _supervise(self, name, fn):
+        s = self.st[name]
+        while True:
+            try:
+                fn()
+                why = "returned"
+            except Exception:
+                why = traceback.format_exc()[-800:]
+            s["restarts"] += 1
+            s["last_error"], s["last_error_t"] = "thread died: " + why[-300:], now()
+            wait = min(60, 2 ** min(s["restarts"], 6))
+            LOG("thread_died", thread=name, restarts=s["restarts"], restart_in_secs=wait, error=why)
+            try:
+                sys.stderr.write("sbxd: background thread %s died (restart %d in %d s): %s\n"
+                                 % (name, s["restarts"], wait, why))
+                sys.stderr.flush()
+            except Exception:
+                pass
+            time.sleep(wait)
+
+    def error(self, name, step, **kv):
+        """Call from an except block: records the exception and logs `<name>_error` at most once a minute per step (a
+        line the log could not write does not count, so the first one that lands comes as soon as the disk has room)."""
+        err = traceback.format_exc()[-600:]
+        t = now()
+        with self.lock:
+            s = self.st.get(name)
+            if s is not None:
+                s["errors"] += 1
+                s["last_error"], s["last_error_t"] = ("%s: %s" % (step, err.strip().splitlines()[-1]))[:300], t
+            rec = self.logged.setdefault((name, step), [0.0, 0])
+            if t - rec[0] < self.LOG_EVERY:
+                rec[1] += 1
+                return
+            suppressed, rec[0], rec[1] = rec[1], t, 0
+        if LOG(name + "_error", step=step, suppressed=suppressed, error=err, **kv) is False:
+            with self.lock:
+                rec[0], rec[1] = 0.0, rec[1] + suppressed + 1
+
+    def guard(self, name, step, fn, *args, **kv):
+        """fn(*args); on an exception, error() and go on. -> whether it ran clean."""
+        try:
+            fn(*args)
+            return True
+        except Exception:
+            self.error(name, step, **kv)
+            return False
+
+    def done(self, name, clean=True):
+        s = self.st.get(name)
+        if s is None:
+            return
+        s["last_loop"] = now()
+        if clean:
+            s["last_ok"], s["consecutive_errors"] = s["last_loop"], 0
+        else:
+            s["consecutive_errors"] += 1
+
+    def backoff(self, name, cap=30):
+        """Extra seconds to wait after consecutive failed iterations: 1, 2, 4 ... up to cap."""
+        s = self.st.get(name)
+        c = s["consecutive_errors"] if s else 0
+        return min(cap, 2 ** (c - 1)) if c else 0
+
+    def note(self, name, **info):
+        s = self.st.get(name)
+        if s is not None:
+            s["info"] = info
+
+    def report(self):
+        t = now()
+        age = lambda v: round(t - v, 1) if v else None  # noqa: E731
+        out = {}
+        for name, s in list(self.st.items()):
+            last = s["last_loop"] or s["started"]
+            out[name] = dict(alive=s["thread"].is_alive() if s["thread"] else False, period_secs=s["period"],
+                             last_loop_age_secs=age(s["last_loop"]), last_ok_age_secs=age(s["last_ok"]),
+                             errors=s["errors"], consecutive_errors=s["consecutive_errors"],
+                             last_error=s["last_error"], last_error_age_secs=age(s["last_error_t"]),
+                             restarts=s["restarts"],
+                             stale=bool(s["period"]) and t - last > max(5 * s["period"], 120), **s["info"])
+        return out
+
+
+THREADS = Threads()
 
 
 # ---------------------------------------------------------------- image cache
@@ -219,11 +353,15 @@ class ImageCache:
         self.inuse_dirty.set()
 
     def publisher(self):
+        """Thread (THREADS "publisher"): publish_inuse once a second at most while creates mark it dirty; wakes at least
+        once a minute so /v1/health shows it alive."""
         while True:
-            self.inuse_dirty.wait()
-            self.inuse_dirty.clear()
-            self.publish_inuse()
-            time.sleep(1)
+            clean = True
+            if self.inuse_dirty.wait(60):
+                self.inuse_dirty.clear()
+                clean = THREADS.guard("publisher", "publish_inuse", self.publish_inuse)
+            THREADS.done("publisher", clean)
+            time.sleep(1 + THREADS.backoff("publisher"))
 
     def publish_inuse(self):
         """<shared>/inuse/<job>.json: the keys this node's live sandboxes use, refreshed by the reaper every minute."""
@@ -2375,9 +2513,12 @@ class Server:
         """Every few seconds: each sandbox's charged memory = committed bytes of its sentry memory files (st_blocks of
         /memfd:runsc-memory: application memory, page cache and tmpfs of the sandbox as the host is charged for them;
         and /memfd:systrap-memory)
-        plus the anonymous RSS of its runsc processes (sentry Go heap, gofer, exec clients). Not summed PSS/RSS."""
+        plus the anonymous RSS of its runsc processes (sentry Go heap, gofer, exec clients). Not summed PSS/RSS.
+        Thread (THREADS "sampler"): a failed pass is logged at most once a minute and the next one waits longer
+        (THREADS.backoff)."""
         while True:
             t = now()
+            clean = True
             try:
                 cmd = proc_cmdlines()
                 by_root = collections.defaultdict(list)
@@ -2412,80 +2553,111 @@ class Server:
                     self.write_samples(t)
                 self.cg_bytes = cgroup_nonfile_bytes(self.cg)
             except Exception:
-                LOG("sampler_error", error=traceback.format_exc()[-600:])
-            time.sleep(max(0.5, self.a.sample_sec - (now() - t)))
+                clean = False
+                THREADS.error("sampler", "pass")
+            THREADS.done("sampler", clean)
+            time.sleep(max(0.5, self.a.sample_sec - (now() - t)) + THREADS.backoff("sampler"))
 
     def run_enforcer(self):
         """memenforce.py, the per-sandbox memory limit, as its own process (a thread here was starved by the daemon's
-        load, see that file), restarted if it exits; started from here so it shares this daemon's user namespace."""
+        load, see that file), restarted if it exits; started from here so it shares this daemon's user namespace.
+        Thread (THREADS "enforcer"): a failure to start it, or a child that exits within 30 s, waits longer before the
+        next start (THREADS.backoff); /v1/health shows the running child's pid."""
         args = ["--factor", str(self.a.mem_limit_factor), "--rest-charge-mb", str(self.a.mem_rest_charge_mb)] + \
             (["--off"] if self.a.mem_limit == "off" else [])
         log = os.path.join(self.job_dir, "memenforce.jsonl")
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memenforce.py")
         while True:
             t0 = now()
-            with open(os.path.join(self.job_dir, "memenforce.err"), "ab") as err:
-                p = subprocess.Popen([sys.executable, "-I", script, "--job-dir", self.job_dir, "--log", log] + args,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
-            rc = p.wait()
-            LOG("enforcer_exit", rc=rc, secs=round(now() - t0, 1))
-            time.sleep(2)
+            try:
+                with open(os.path.join(self.job_dir, "memenforce.err"), "ab") as err:
+                    p = subprocess.Popen([sys.executable, "-I", script, "--job-dir", self.job_dir, "--log", log] + args,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
+                THREADS.note("enforcer", child_pid=p.pid, child_started=round(t0, 1))
+                rc = p.wait()
+                THREADS.note("enforcer", child_pid=None, last_exit_rc=rc)
+                LOG("enforcer_exit", rc=rc, secs=round(now() - t0, 1))
+                THREADS.done("enforcer", now() - t0 >= 30)
+            except Exception:
+                THREADS.error("enforcer", "start")
+                THREADS.done("enforcer", False)
+            time.sleep(2 + THREADS.backoff("enforcer"))
 
     def run_egress(self):
-        """egressproxy.py (--net-mode egress), restarted if it exits; its log is <job dir>/egress.jsonl."""
+        """egressproxy.py (--net-mode egress), restarted if it exits; its log is <job dir>/egress.jsonl. Thread (THREADS
+        "egress"), backing off as run_enforcer does."""
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "egressproxy.py")
         while True:
             t0 = now()
-            with open(os.path.join(self.job_dir, "egress.err"), "ab") as err:
-                p = subprocess.Popen([sys.executable, "-I", script, "--socket", self.egress_sock,
-                                      "--allow", self.a.egress_allow, "--ports", self.a.egress_ports,
-                                      "--log", os.path.join(self.job_dir, "egress.jsonl")],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-                                     preexec_fn=die_with_parent)
-            rc = p.wait()
-            LOG("egress_proxy_exit", rc=rc, secs=round(now() - t0, 1))
-            time.sleep(2)
+            try:
+                with open(os.path.join(self.job_dir, "egress.err"), "ab") as err:
+                    p = subprocess.Popen([sys.executable, "-I", script, "--socket", self.egress_sock,
+                                          "--allow", self.a.egress_allow, "--ports", self.a.egress_ports,
+                                          "--log", os.path.join(self.job_dir, "egress.jsonl")],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                         preexec_fn=die_with_parent)
+                THREADS.note("egress", child_pid=p.pid, child_started=round(t0, 1))
+                rc = p.wait()
+                THREADS.note("egress", child_pid=None, last_exit_rc=rc)
+                LOG("egress_proxy_exit", rc=rc, secs=round(now() - t0, 1))
+                THREADS.done("egress", now() - t0 >= 30)
+            except Exception:
+                THREADS.error("egress", "start")
+                THREADS.done("egress", False)
+            time.sleep(2 + THREADS.backoff("egress"))
+
+    REAPER_SEC = 10
 
     def reaper(self):
+        """Thread (THREADS "reaper"), every REAPER_SEC: each sandbox's ttl, idle_ttl, stopped_ttl and loss; and every
+        sixth pass the image in-use list, each sandbox's meta.json and the `status` line, every sixtieth the shared
+        cache's cap. Each of those steps and each sandbox runs in its own try, so a failure (ENOSPC while the job or
+        log filesystem is full, one bad record) is logged at most once a minute per step and every other step and
+        sandbox still runs; the fixed period is its backoff."""
         n = 0
         while True:
-            time.sleep(10)
+            time.sleep(self.REAPER_SEC)
             n += 1
+            clean = True
             if n % 6 == 0:
-                self.images.publish_inuse()
+                clean &= THREADS.guard("reaper", "publish_inuse", self.images.publish_inuse)
             if n % 60 == 0:
-                self.images.enforce_cap()
+                clean &= THREADS.guard("reaper", "enforce_cap", self.images.enforce_cap)
             for sb in list(self.sandboxes.values()):
                 if sb.deleted:  # deleted since the snapshot above; a dead process here is the delete, not a loss
                     continue
-                try:
-                    idle = now() - sb.last_active
-                    reason = None
-                    if sb.meta.get("stopped"):  # no processes to judge; kept until --stopped-ttl
-                        if now() - sb.meta["stopped"] > self.a.stopped_ttl:
-                            self.delete(sb.id, "stopped_ttl")
-                        continue
-                    if sb.running_execs == 0 and idle > sb.meta["idle_ttl_sec"]:
-                        reason = "idle_ttl"
-                    elif sb.meta["ttl_sec"] and now() - sb.meta["created"] > sb.meta["ttl_sec"]:
-                        reason = "ttl"
-                    elif sb.lost and idle > 600:
-                        reason = "lost"
-                    elif n % 6 == 0 and sb.sentry_pid is None and not sb.alive():
-                        sb.read_enforce_state()
-                        sb.lost = sb.lost or "sandbox process gone"
-                        LOG("sandbox_lost", id=sb.id)
-                    if reason:
-                        self.delete(sb.id, reason)
-                    elif n % 6 == 0:
-                        sb.save()
-                except Exception:
-                    LOG("reaper_error", error=traceback.format_exc()[-600:])
+                clean &= THREADS.guard("reaper", "sandbox", self.reap_one, sb, n, id=sb.id)
             if n % 6 == 0:
-                c = self.capacity()
-                LOG("status", n=c["n_sandboxes"], starting=c["starting"], charged_gb=round(c["charged_bytes"] / GB, 2),
-                    cgroup_gb=round((c["cgroup_nonfile_bytes"] or 0) / GB, 2), free_gb=round(c["free_bytes"] / GB, 1),
-                    load=c["loadavg"][0], counters=dict(self.counters))
+                clean &= THREADS.guard("reaper", "status", self.log_status)
+            THREADS.done("reaper", clean)
+
+    def reap_one(self, sb, n):
+        idle = now() - sb.last_active
+        reason = None
+        if sb.meta.get("stopped"):  # no processes to judge; kept until --stopped-ttl
+            if now() - sb.meta["stopped"] > self.a.stopped_ttl:
+                self.delete(sb.id, "stopped_ttl")
+            return
+        if sb.running_execs == 0 and idle > sb.meta["idle_ttl_sec"]:
+            reason = "idle_ttl"
+        elif sb.meta["ttl_sec"] and now() - sb.meta["created"] > sb.meta["ttl_sec"]:
+            reason = "ttl"
+        elif sb.lost and idle > 600:
+            reason = "lost"
+        elif n % 6 == 0 and sb.sentry_pid is None and not sb.alive():
+            sb.read_enforce_state()
+            sb.lost = sb.lost or "sandbox process gone"
+            LOG("sandbox_lost", id=sb.id)
+        if reason:
+            self.delete(sb.id, reason)
+        elif n % 6 == 0:
+            sb.save()
+
+    def log_status(self):
+        c = self.capacity()
+        LOG("status", n=c["n_sandboxes"], starting=c["starting"], charged_gb=round(c["charged_bytes"] / GB, 2),
+            cgroup_gb=round((c["cgroup_nonfile_bytes"] or 0) / GB, 2), free_gb=round(c["free_bytes"] / GB, 1),
+            load=c["loadavg"][0], counters=dict(self.counters))
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2571,9 +2743,9 @@ def route(method, parts, q, body):
     if p == ["health"] and method == "GET":
         # set_id: --set-id, the group of pilots this daemon belongs to (null for none), for a gateway or scheduler
         # that keeps a group's sandboxes on its own pilots; image_key_extra: --image-key-extra, so the gateway's
-        # image keys match this node's
+        # image keys match this node's; threads: each background thread's liveness (Threads.report)
         return dict(SRV.capacity(), node=SRV.node, job=SRV.job, key=SRV.key, time=now(), arch=builder.ARCH, env_outside=builder.ENV_OUTSIDE,
-                    set_id=SRV.a.set_id or None, image_key_extra=IMAGE_KEY_EXTRA or None,
+                    set_id=SRV.a.set_id or None, image_key_extra=IMAGE_KEY_EXTRA or None, threads=THREADS.report(),
                     images=sorted(k for k in os.listdir(SRV.images.root)
                                   if len(k) == 32 and os.path.exists(os.path.join(SRV.images.root, k, "meta.json"))))
     if p == ["prebuild"] and method == "POST":
@@ -2798,12 +2970,12 @@ def main():
     SRV.images.release_own_claims()
     SRV.images.publish_inuse()
     threading.Thread(target=SRV.images.enforce_cap, daemon=True).start()
-    threading.Thread(target=SRV.sampler, daemon=True).start()
-    threading.Thread(target=SRV.reaper, daemon=True).start()
-    threading.Thread(target=SRV.run_enforcer, daemon=True).start()
+    THREADS.start("sampler", SRV.sampler, period=a.sample_sec)
+    THREADS.start("reaper", SRV.reaper, period=Server.REAPER_SEC)
+    THREADS.start("enforcer", SRV.run_enforcer)
     if a.net_mode == "egress":
-        threading.Thread(target=SRV.run_egress, daemon=True).start()
-    threading.Thread(target=SRV.images.publisher, daemon=True).start()
+        THREADS.start("egress", SRV.run_egress)
+    THREADS.start("publisher", SRV.images.publisher, period=60)
     httpd = ThreadingServer((a.bind, a.port), Handler)
 
     def drain_and_exit():

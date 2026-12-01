@@ -10,7 +10,7 @@ route, to ADDR (10.89.0.1) on the relay's side. The relay listens on ADDR:PORT a
 proxy's Unix socket SOCK (egressproxy.py, in the node's namespace). So the netgofer reaches ADDR:PORT and nothing else:
 no other route exists. (ADDR is not local to the netgofer's namespace on purpose: netgofer refuses every address that
 was local there when it started.)"""
-import ctypes, os, signal, socket, subprocess, sys, threading
+import ctypes, os, signal, socket, subprocess, sys, threading, time
 
 args = sys.argv[1:]
 relay = None
@@ -71,16 +71,24 @@ def egress_relay(sock_path, listen):
             ls.listen(256)
             os.write(up_w, b"2")
             os.close(up_w)
-            while True:
-                c, _ = ls.accept()
+            while True:  # lives as long as the sandbox: one failed connection (EMFILE, no thread) must not end it
+                try:
+                    c, _ = ls.accept()
+                except OSError:
+                    time.sleep(0.1)
+                    continue
                 try:
                     u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     u.connect(sock_path)
                 except OSError:
                     c.close()
                     continue
-                threading.Thread(target=pump, args=(c, u), daemon=True).start()
-                threading.Thread(target=pump, args=(u, c), daemon=True).start()
+                try:
+                    threading.Thread(target=pump, args=(c, u), daemon=True).start()
+                    threading.Thread(target=pump, args=(u, c), daemon=True).start()
+                except RuntimeError:
+                    for x in (c, u):
+                        x.close()
         finally:
             os._exit(1)
     os.close(up_w)

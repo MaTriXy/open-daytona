@@ -225,7 +225,10 @@ class Handler(socketserver.BaseRequestHandler):
                 up.close()
             rec["secs"] = round(time.time() - t0, 3)
             if self.server.log:
-                self.server.log.write(json.dumps(rec) + "\n")
+                try:  # a full log filesystem (ENOSPC) loses the line, not the proxy
+                    self.server.log.write(json.dumps(rec) + "\n")
+                except (OSError, ValueError):
+                    pass
 
 
 def plain_request(head, method, target, host, port):

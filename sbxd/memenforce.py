@@ -90,12 +90,39 @@ ap.add_argument("--off", action="store_true")
 ap.add_argument("--rest-charge-mb", type=float, default=36)
 a = SBX = REST_CHARGE = None  # set in __main__ (the module imports without them for tests/memenforce_test.py)
 _log_lock = threading.Lock()
+_log_dropped = 0
+_err_logged = {}  # where -> [time last logged, errors since not logged]
 
 
 def LOG(ev, **kw):
-    line = json.dumps(dict(t=round(time.time(), 3), ev=ev, **kw))
-    with _log_lock, open(a.log, "a") as f:
-        f.write(line + "\n")
+    """One JSON line in --log. A failed write (ENOSPC or EDQUOT on a full log filesystem) is dropped and counted, never
+    raised, so it cannot end the main loop or a kill in flight; the first line that lands after drops is
+    `log_dropped`."""
+    global _log_dropped
+    try:
+        line = json.dumps(dict(t=round(time.time(), 3), ev=ev, **kw), default=str)
+    except Exception:
+        line = json.dumps({"t": round(time.time(), 3), "ev": ev, "note": "fields not loggable"})
+    with _log_lock:
+        try:
+            with open(a.log, "a") as f:
+                if _log_dropped:
+                    f.write(json.dumps({"t": round(time.time(), 3), "ev": "log_dropped", "lines": _log_dropped}) + "\n")
+                f.write(line + "\n")
+            _log_dropped = 0
+        except Exception:
+            _log_dropped += 1
+
+
+def log_error(where, **kw):
+    """From an except block in the main loop: `loop_error` at most once a minute per `where`, with the count skipped."""
+    t = time.time()
+    rec = _err_logged.setdefault(where, [0.0, 0])
+    if t - rec[0] < 60:
+        rec[1] += 1
+        return
+    LOG("loop_error", where=where, suppressed=rec[1], error=traceback.format_exc()[-600:], **kw)
+    rec[0], rec[1] = t, 0
 
 
 def proc_cmdlines():
@@ -153,6 +180,16 @@ class Sb:
             self.written = st
         except OSError:
             pass
+
+    def spawn(self, flag, target, *args):
+        """Set the busy flag `flag` and run target(*args) in a thread, which clears the flag when it returns; if the
+        thread cannot start (RuntimeError: can't start new thread), clear it here, or the sandbox is never judged again."""
+        setattr(self, flag, True)
+        try:
+            threading.Thread(target=target, args=args, daemon=True).start()
+        except Exception:
+            setattr(self, flag, False)
+            raise
 
     def runsc(self, *args, timeout=30):
         """runsc with the sandbox's flags. Reads and ps (not kill) are tracked in self.reads, so that a kill can end
@@ -477,13 +514,13 @@ class Sb:
             self.hard_since = t
         if self.hard_busy or t - self.last_hard < 1.0:
             return
-        self.hard_busy, self.last_hard = True, t
+        self.last_hard = t
         if t - self.hard_since >= HARD_GRACE:
             why = "past %d MB for %.0f s whatever was killed" % ((HARD_FACTOR * limit + HARD_EXTRA) // (1 << 20),
                                                                 t - self.hard_since)
-            threading.Thread(target=self.kill_sandbox, args=(used, limit, why), daemon=True).start()
+            self.spawn("hard_busy", self.kill_sandbox, used, limit, why)
         else:
-            threading.Thread(target=self.hard_kill, args=(used, limit), daemon=True).start()
+            self.spawn("hard_busy", self.hard_kill, used, limit)
 
     def hard_kill(self, used, limit):
         """The busiest process from outside: `runsc ps` (host side, no exec in the sandbox), then runsc kill --pid.
@@ -592,77 +629,80 @@ def main():
         if os.getppid() != ppid:  # sbxd is gone (stopped or reloaded): the next one starts its own enforcer
             LOG("exit", reason="parent gone")
             return
-        if t - t_ctl > 5:
-            t_ctl = t
-            try:
-                v = open(os.path.join(a.job_dir, "mem_limit")).read().strip()
-                off, factor = (True, factor) if v == "off" else (False, float(v))
-            except (OSError, ValueError):
-                factor, off = a.factor, a.off
-        if t - t_scan > 0.5:  # new and removed sandboxes
-            t_scan = t
-            try:
-                names = set(os.listdir(SBX))
-            except OSError:
-                names = set()
-            for n in list(sbs):
-                if n not in names or not os.path.exists(os.path.join(SBX, n, "enforce.json")):
-                    sbs.pop(n)
-            new = []
-            for n in names - set(sbs):
+        try:
+            if t - t_ctl > 5:
+                t_ctl = t
                 try:
-                    sbs[n] = Sb(json.load(open(os.path.join(SBX, n, "enforce.json"))))
-                    new.append(sbs[n])
-                except (OSError, ValueError, KeyError):
-                    pass
-            unlocated = [s for s in sbs.values() if s.memfd is None]
-            if unlocated:
-                cmd = proc_cmdlines()
-                for s in unlocated:
-                    pid = next((p for p, c in cmd.items() if c.startswith("runsc-sandbox")
-                                and "--root=%s " % s.spec["state_dir"] in c + " "), None)
-                    if pid:
-                        s.sentry = pid
-                        try:
-                            s.memfd = ["/proc/%d/fd/%s" % (pid, fd) for fd in os.listdir("/proc/%d/fd" % pid)
-                                       if os.readlink("/proc/%d/fd/%s" % (pid, fd)).startswith(
-                                           ("/memfd:runsc-memory", "/memfd:systrap-memory"))] or None
-                        except OSError:
-                            pass
-        for s in list(sbs.values()):
-            if not s.memfd:
-                continue
-            try:
-                used = sum(os.stat(f).st_blocks * 512 for f in s.memfd) + REST_CHARGE
-            except OSError:
-                s.memfd = None  # gone or restarted: located again at the next scan
-                continue
-            s.used, s.peak = used, max(s.peak, used)
-            if off:
-                continue
-            limit = int(float(s.spec["memory_gb"]) * GB * factor)
-            s.backstop(used, limit, time.time())
-            if s.busy:
-                continue
-            if used <= limit and s.want_snapshot(used, limit, time.time()):
-                s.snap_busy = True
-                threading.Thread(target=s.snapshot, args=(used, limit), daemon=True).start()
-            elif used <= SNAP_FRACTION * limit and not s.snap_busy and time.time() - s.census_t > CENSUS_SEC:
-                s.snap_busy = True
-                threading.Thread(target=s.census, daemon=True).start()
-            if used > limit:
-                s.busy = True
-                threading.Thread(target=s.oom_kill, args=(used, limit), daemon=True).start()
-        if time.time() - t_write > 1.0:
-            t_write = time.time()
+                    v = open(os.path.join(a.job_dir, "mem_limit")).read().strip()
+                    off, factor = (True, factor) if v == "off" else (False, float(v))
+                except (OSError, ValueError):
+                    factor, off = a.factor, a.off
+            if t - t_scan > 0.5:  # new and removed sandboxes
+                t_scan = t
+                try:
+                    names = set(os.listdir(SBX))
+                except OSError:
+                    names = set()
+                for n in list(sbs):
+                    if n not in names or not os.path.exists(os.path.join(SBX, n, "enforce.json")):
+                        sbs.pop(n)
+                new = []
+                for n in names - set(sbs):
+                    try:
+                        sbs[n] = Sb(json.load(open(os.path.join(SBX, n, "enforce.json"))))
+                        new.append(sbs[n])
+                    except (OSError, ValueError, KeyError):
+                        pass
+                unlocated = [s for s in sbs.values() if s.memfd is None]
+                if unlocated:
+                    cmd = proc_cmdlines()
+                    for s in unlocated:
+                        pid = next((p for p, c in cmd.items() if c.startswith("runsc-sandbox")
+                                    and "--root=%s " % s.spec["state_dir"] in c + " "), None)
+                        if pid:
+                            s.sentry = pid
+                            try:
+                                s.memfd = ["/proc/%d/fd/%s" % (pid, fd) for fd in os.listdir("/proc/%d/fd" % pid)
+                                           if os.readlink("/proc/%d/fd/%s" % (pid, fd)).startswith(
+                                               ("/memfd:runsc-memory", "/memfd:systrap-memory"))] or None
+                            except OSError:
+                                pass
             for s in list(sbs.values()):
-                s.write_state()
-        passes.append(time.time() - t)
-        if time.time() - t_stat > 60:
-            ps = sorted(passes)
-            LOG("stats", sandboxes=len(sbs), passes=len(ps), pass_ms_p50=round(1000 * ps[len(ps) // 2], 2),
-                pass_ms_p99=round(1000 * ps[int(len(ps) * .99)], 2))
-            passes, t_stat = [], time.time()
+                try:
+                    if not s.memfd:
+                        continue
+                    try:
+                        used = sum(os.stat(f).st_blocks * 512 for f in s.memfd) + REST_CHARGE
+                    except OSError:
+                        s.memfd = None  # gone or restarted: located again at the next scan
+                        continue
+                    s.used, s.peak = used, max(s.peak, used)
+                    if off:
+                        continue
+                    limit = int(float(s.spec["memory_gb"]) * GB * factor)
+                    s.backstop(used, limit, time.time())
+                    if s.busy:
+                        continue
+                    if used <= limit and s.want_snapshot(used, limit, time.time()):
+                        s.spawn("snap_busy", s.snapshot, used, limit)
+                    elif used <= SNAP_FRACTION * limit and not s.snap_busy and time.time() - s.census_t > CENSUS_SEC:
+                        s.spawn("snap_busy", s.census)
+                    if used > limit:
+                        s.spawn("busy", s.oom_kill, used, limit)
+                except Exception:
+                    log_error("sandbox", id=s.spec.get("cid"))
+            if time.time() - t_write > 1.0:
+                t_write = time.time()
+                for s in list(sbs.values()):
+                    s.write_state()
+            passes.append(time.time() - t)
+            if time.time() - t_stat > 60:
+                ps = sorted(passes)
+                LOG("stats", sandboxes=len(sbs), passes=len(ps), pass_ms_p50=round(1000 * ps[len(ps) // 2], 2),
+                    pass_ms_p99=round(1000 * ps[int(len(ps) * .99)], 2))
+                passes, t_stat = [], time.time()
+        except Exception:
+            log_error("pass")
         time.sleep(max(0.0, POLL_SEC - (time.time() - t)))
 
 
