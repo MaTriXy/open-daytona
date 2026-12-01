@@ -20,7 +20,8 @@ new creates. Every 3 s the gateway reads /v1/health on each address; a node is l
                               the same sandbox.
   /v1/sandboxes/<id>/...      forwarded to the node named by the id's prefix (j<job>); unknown node -> 410.
   GET  /v1/sandboxes, DELETE /v1/sandboxes?label=k=v   fanned out to every live node.
-  GET  /v1/health             the nodes, their capacity and totals, and the admission queue.
+  GET  /v1/health             the nodes, their capacity and totals, the admission queue, and the liveness of the
+                              gateway's background threads (Threads).
 
 CPU admission (admission.py, --cores-per-sandbox, default 0.8; 0 = off): at most floor(live cores / that) sandboxes run;
 further creates wait in a FIFO queue. A /v1 create blocks while queued (body `queue_timeout_sec`, else --queue-timeout,
@@ -100,17 +101,139 @@ def parse_backends(spec):
 
 
 class Log:
+    """The gateway's log: one line per event, appended with one write() of its own (unbuffered, so a line that fails is
+    gone instead of sitting in a buffer that grows while the disk stays full). A failed write (ENOSPC or EDQUOT on a
+    full or over-quota log filesystem, EIO) is dropped and counted, never raised: the health poller, the admission
+    dispatcher and the status thread all log, and a raise here ends the thread that logged. The first line that lands
+    after drops is `log_dropped lines=N`. -> whether the line was written."""
+
     def __init__(self, path):
-        self.f = open(path, "a", buffering=1) if path else sys.stderr
+        self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644) if path else 2
         self.lock = threading.Lock()
+        self.dropped = 0
+
+    def _write(self, data):
+        os.write(self.fd, data)
 
     def __call__(self, msg, **kv):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            line = "[%s] %s %s\n" % (ts, msg, " ".join("%s=%s" % (k, json.dumps(v)) for k, v in kv.items()))
+        except Exception:
+            line = "[%s] %s (fields not loggable)\n" % (ts, msg)
         with self.lock:
-            self.f.write("[%s] %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg,
-                                           " ".join("%s=%s" % (k, json.dumps(v)) for k, v in kv.items())))
+            try:
+                if self.dropped:
+                    self._write(("[%s] log_dropped lines=%d\n" % (ts, self.dropped)).encode())
+                    self.dropped = 0
+                self._write(line.encode("utf-8", "replace"))
+                return True
+            except Exception:
+                self.dropped += 1
+                return False
 
 
 LOG = Log(None)
+
+
+class Threads:
+    """The gateway's long-lived background threads (discover: the health poller; admission: the queue's dispatcher;
+    status), each started by start(), which runs it again if it ever returns or raises (`thread_died`, logged and
+    printed to stderr, then restarted after a backoff of up to 60 s). Inside each loop, error() records a failed step
+    and logs it at most once a minute per (thread, step), with the count of the ones not logged; done() marks an
+    iteration finished, and clean when nothing in it failed. /v1/health reports each one (report()), so a dead or stuck
+    thread is visible: its `alive`, the age of its last finished and last clean iteration, its errors, and `stale` when
+    its last iteration is older than max(5 periods, 120 s). Same as sbxd/sbxd.py Threads."""
+    LOG_EVERY = 60
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.st = {}
+        self.logged = {}  # (thread, step) -> [time last logged, errors since not logged]
+
+    def start(self, name, fn, period=None):
+        self.st[name] = {"period": period, "started": time.time(), "last_loop": None, "last_ok": None, "errors": 0,
+                         "consecutive_errors": 0, "last_error": None, "last_error_t": None, "restarts": 0,
+                         "thread": None}
+        t = threading.Thread(target=self._supervise, args=(name, fn), name=name, daemon=True)
+        self.st[name]["thread"] = t
+        t.start()
+        return t
+
+    def _supervise(self, name, fn):
+        s = self.st[name]
+        while True:
+            try:
+                fn()
+                why = "returned"
+            except Exception:
+                why = traceback.format_exc()[-800:]
+            s["restarts"] += 1
+            s["last_error"], s["last_error_t"] = "thread died: " + why[-300:], time.time()
+            wait = min(60, 2 ** min(s["restarts"], 6))
+            LOG("thread_died", thread=name, restarts=s["restarts"], restart_in_secs=wait, error=why)
+            try:
+                sys.stderr.write("gateway: background thread %s died (restart %d in %d s): %s\n"
+                                 % (name, s["restarts"], wait, why))
+                sys.stderr.flush()
+            except Exception:
+                pass
+            time.sleep(wait)
+
+    def error(self, name, step, **kv):
+        """Call from an except block: records the exception and logs `<name>_error` at most once a minute per step (a
+        line the log could not write does not count, so the first one that lands comes as soon as the disk has room)."""
+        err = traceback.format_exc()[-600:]
+        t = time.time()
+        with self.lock:
+            s = self.st.get(name)
+            if s is not None:
+                s["errors"] += 1
+                s["last_error"], s["last_error_t"] = ("%s: %s" % (step, err.strip().splitlines()[-1]))[:300], t
+            rec = self.logged.setdefault((name, step), [0.0, 0])
+            if t - rec[0] < self.LOG_EVERY:
+                rec[1] += 1
+                return
+            suppressed, rec[0], rec[1] = rec[1], t, 0
+        if LOG(name + "_error", step=step, suppressed=suppressed, error=err, **kv) is False:
+            with self.lock:
+                rec[0], rec[1] = 0.0, rec[1] + suppressed + 1
+
+    def guard(self, name, step, fn, *args, **kv):
+        """fn(*args); on an exception, error() and go on. -> whether it ran clean."""
+        try:
+            fn(*args)
+            return True
+        except Exception:
+            self.error(name, step, **kv)
+            return False
+
+    def done(self, name, clean=True):
+        s = self.st.get(name)
+        if s is None:
+            return
+        s["last_loop"] = time.time()
+        if clean:
+            s["last_ok"], s["consecutive_errors"] = s["last_loop"], 0
+        else:
+            s["consecutive_errors"] += 1
+
+    def report(self):
+        t = time.time()
+        age = lambda v: round(t - v, 1) if v else None  # noqa: E731
+        out = {}
+        for name, s in list(self.st.items()):
+            last = s["last_loop"] or s["started"]
+            out[name] = dict(alive=s["thread"].is_alive() if s["thread"] else False, period_secs=s["period"],
+                             last_loop_age_secs=age(s["last_loop"]), last_ok_age_secs=age(s["last_ok"]),
+                             errors=s["errors"], consecutive_errors=s["consecutive_errors"],
+                             last_error=s["last_error"], last_error_age_secs=age(s["last_error_t"]),
+                             restarts=s["restarts"],
+                             stale=bool(s["period"]) and t - last > max(5 * s["period"], 120))
+        return out
+
+
+THREADS = Threads()
 
 
 class Pool:
@@ -165,6 +288,10 @@ class Gateway:
     def log(self, msg, **kv):
         LOG(msg, **kv)
 
+    @property
+    def threads(self):  # for admission.py, which starts its dispatcher under the same supervisor
+        return THREADS
+
     def auth_headers(self, extra=None):
         h = {"Authorization": "Bearer " + self.token}
         h.update(extra or {})
@@ -196,55 +323,95 @@ class Gateway:
         self.drained = drained
         return list(dict.fromkeys(addrs))
 
+    DISCOVER_SEC = 3
+
     def discover(self):
+        """Thread (THREADS "discover"), every DISCOVER_SEC: one probe round (discover_round), then the admission
+        count's correction from it. A failed round (a probe thread that cannot start, a malformed health answer) is
+        logged at most once a minute and the next round runs on time: a node unprobed for 15 s stops getting creates,
+        so this thread does not back off."""
         inflight = {}
         refused_since = {}
         while True:
             t = time.time()
-            res = {}
-            for addr in self.addresses():
-                th = inflight.get(addr)
-                if th is not None and th.is_alive():  # still waiting on that daemon: no second probe
-                    continue
-                th = threading.Thread(target=self.probe, args=(addr, res), daemon=True)
-                th.start()
-                inflight[addr] = th
-            for th in list(inflight.values()):
-                th.join(max(0.0, 3 - (time.time() - t)))
-            with self.lock:
-                for addr, (state, h) in list(res.items()):
-                    if state == "ok":
-                        refused_since.pop(addr, None)
-                        k = h["key"]
-                        if k not in self.nodes:
-                            LOG("node_up", key=k, addr="%s:%d" % addr, node=h["node"])
-                        elif self.nodes[k].get("slow"):
-                            LOG("node_recovered", key=k, silent_secs=round(time.time() - self.nodes[k]["at"], 1))
-                        drain = addr in self.drained
-                        if k in self.nodes and bool(self.nodes[k].get("drain")) != drain:
-                            LOG("node_drain" if drain else "node_undrain", key=k)
-                        self.nodes[k] = {"addr": addr, "health": h, "at": time.time(), "drain": drain}
-                    elif state == "refused":
-                        refused_since.setdefault(addr, time.time())
-                    else:
-                        refused_since.pop(addr, None)
-                for k in list(self.nodes):
-                    n = self.nodes[k]
-                    silent = time.time() - n["at"]
-                    refused = time.time() - refused_since.get(n["addr"], time.time())
-                    if silent > GONE_SEC or (refused > REFUSED_GONE_SEC and silent > REFUSED_GONE_SEC):
-                        LOG("node_gone", key=k, silent_secs=round(silent, 1), refused_secs=round(refused, 1))
-                        self.nodes.pop(k)
-                    elif silent > 15 and not n.get("slow"):
-                        n["slow"] = True
-                        LOG("node_slow", key=k, silent_secs=round(silent, 1))
-                live = [v for v in self.nodes.values() if time.time() - v["at"] < 15]
-                complete = all(v["at"] >= t for v in live)  # every live node answered in this round
-                used = sum(int(v["health"].get("n_sandboxes") or 0) + int(v["health"].get("starting") or 0)
-                           - int(v["health"].get("n_stopped") or 0) for v in live)
-            if complete:
-                self.adm.reconcile(used, t)
-            time.sleep(max(0.5, 3 - (time.time() - t)))
+            clean = True
+            try:
+                complete, used = self.discover_round(t, inflight, refused_since)
+                if complete:
+                    self.adm.reconcile(used, t)
+            except Exception:
+                clean = False
+                THREADS.error("discover", "round")
+            THREADS.done("discover", clean)
+            time.sleep(max(0.5, self.DISCOVER_SEC - (time.time() - t)))
+
+    def discover_round(self, t, inflight, refused_since):
+        """Probe every address (one thread each, none while the last probe of it is still waiting), update the node
+        table from the answers that came within the round. -> (every live node answered this round, sandboxes used)."""
+        res = {}
+        for addr in self.addresses():
+            th = inflight.get(addr)
+            if th is not None and th.is_alive():  # still waiting on that daemon: no second probe
+                continue
+            th = threading.Thread(target=self.probe, args=(addr, res), daemon=True)
+            th.start()
+            inflight[addr] = th
+        for th in list(inflight.values()):
+            th.join(max(0.0, self.DISCOVER_SEC - (time.time() - t)))
+        with self.lock:
+            for addr, (state, h) in list(res.items()):
+                try:
+                    self.take_answer(addr, state, h, refused_since)
+                except Exception:  # one daemon's malformed answer must not cost the others theirs
+                    THREADS.error("discover", "answer", addr="%s:%d" % addr)
+            for k in list(self.nodes):
+                n = self.nodes[k]
+                silent = time.time() - n["at"]
+                refused = time.time() - refused_since.get(n["addr"], time.time())
+                if silent > GONE_SEC or (refused > REFUSED_GONE_SEC and silent > REFUSED_GONE_SEC):
+                    LOG("node_gone", key=k, silent_secs=round(silent, 1), refused_secs=round(refused, 1))
+                    self.nodes.pop(k)
+                elif silent > 15 and not n.get("slow"):
+                    n["slow"] = True
+                    LOG("node_slow", key=k, silent_secs=round(silent, 1))
+            live = [v for v in self.nodes.values() if time.time() - v["at"] < 15]
+            complete = all(v["at"] >= t for v in live)  # every live node answered in this round
+            used = sum(int(v["health"].get("n_sandboxes") or 0) + int(v["health"].get("starting") or 0)
+                       - int(v["health"].get("n_stopped") or 0) for v in live)
+        return complete, used
+
+    def take_answer(self, addr, state, h, refused_since):
+        """One probe's answer into the node table (under self.lock)."""
+        if state == "ok":
+            refused_since.pop(addr, None)
+            k = h["key"]
+            if k not in self.nodes:
+                LOG("node_up", key=k, addr="%s:%d" % addr, node=h["node"])
+            elif self.nodes[k].get("slow"):
+                LOG("node_recovered", key=k, silent_secs=round(time.time() - self.nodes[k]["at"], 1))
+            drain = addr in self.drained
+            if k in self.nodes and bool(self.nodes[k].get("drain")) != drain:
+                LOG("node_drain" if drain else "node_undrain", key=k)
+            self.nodes[k] = {"addr": addr, "health": h, "at": time.time(), "drain": drain}
+        elif state == "refused":
+            refused_since.setdefault(addr, time.time())
+        else:
+            refused_since.pop(addr, None)
+
+    STATUS_SEC = 60
+
+    def status_loop(self):
+        """Thread (THREADS "status"): the `status` line every STATUS_SEC; a failed one is logged as a step error."""
+        while True:
+            time.sleep(self.STATUS_SEC)
+            THREADS.done("status", THREADS.guard("status", "status", self.log_status))
+
+    def log_status(self):
+        live = self.live()
+        with self.lock:
+            slow = {k: round(time.time() - v["at"], 1) for k, v in self.nodes.items() if k not in live}
+        LOG("status", nodes={k: {"n": v["health"]["n_sandboxes"], "free_gb": round(v["health"]["free_bytes"] / GB, 1)}
+                             for k, v in live.items()}, slow=slow, counters=dict(self.counters))
 
     def live(self):
         with self.lock:
@@ -481,7 +648,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                           age=round(time.time() - v["at"], 1), drain=v.get("drain", False))
                                                   for k, v in live.items()},
                                         "totals": dict(tot), "counters": dict(GW.counters),
-                                        "admission": GW.adm.stats() if GW.adm.enabled else None})
+                                        "admission": GW.adm.stats() if GW.adm.enabled else None,
+                                        "threads": THREADS.report()})
             if parts == ["v1", "sandboxes"] and method == "POST":
                 st, ct, data = GW.admit_create(body)
                 return self._send(st, data, ct)
@@ -569,17 +737,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     LOG = Log(a.log)
     GW = Gateway(a)
-    threading.Thread(target=GW.discover, daemon=True).start()
-
-    def status():
-        while True:
-            time.sleep(60)
-            live = GW.live()
-            with GW.lock:
-                slow = {k: round(time.time() - v["at"], 1) for k, v in GW.nodes.items() if k not in live}
-            LOG("status", nodes={k: {"n": v["health"]["n_sandboxes"], "free_gb": round(v["health"]["free_bytes"] / GB, 1)}
-                                 for k, v in live.items()}, slow=slow, counters=dict(GW.counters))
-    threading.Thread(target=status, daemon=True).start()
+    THREADS.start("discover", GW.discover, period=Gateway.DISCOVER_SEC)
+    THREADS.start("status", GW.status_loop, period=Gateway.STATUS_SEC)
     LOG("start", bind=a.bind, port=a.port)
     ThreadingServer((a.bind, a.port), Handler).serve_forever()
 

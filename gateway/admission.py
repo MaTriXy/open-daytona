@@ -62,7 +62,7 @@ class Admission:
         self.pause_until = 0.0
         self.order = 0                              # admissions so far (tests read FIFO order from the log)
         if self.enabled:
-            threading.Thread(target=self._dispatch, daemon=True).start()
+            gw.threads.start("admission", self._dispatch, period=0.5)
 
     @property
     def enabled(self):
@@ -187,41 +187,59 @@ class Admission:
                     "oldest_wait_secs": round(time.time() - oldest, 1) if oldest else 0}
 
     def _dispatch(self):
+        """Thread (the gateway's THREADS "admission"): one _dispatch_once per pass; a pass that raises is logged at
+        most once a minute and the next one runs, so the queue keeps moving."""
         while True:
-            with self.cond:
-                self.cond.wait(0.5)
-                now = time.time()
-                for e in [e for e in self.queue if e.state == "queued" and e.deadline and now > e.deadline]:
-                    e.error = (503, "queued %.0f s without a free slot (capacity %s, running %d, queued %d)" % (
-                        now - e.t_enq, self.capacity(), self.running, len(self.queue)))
-                    if e.park and self.retry_grace > 0:  # keep the place for a retry (module docstring)
-                        e.state, e.parked_until = "parked", now + self.retry_grace
-                        self.gw.log("queue_parked", qid=e.qid, waited=e.wait_secs(), grace=self.retry_grace)
-                    else:
-                        self.queue.remove(e)
-                        e.state, e.t_end = "expired", now
-                        self.gw.log("queue_expired", qid=e.qid, waited=e.wait_secs())
-                    e.ev.set()
-                for e in [e for e in self.queue if e.state == "parked" and now > e.parked_until]:
+            clean = True
+            try:
+                self._dispatch_once()
+            except Exception:
+                clean = False
+                self.gw.threads.error("admission", "pass")
+            self.gw.threads.done("admission", clean)
+
+    def _dispatch_once(self):
+        with self.cond:
+            self.cond.wait(0.5)
+            now = time.time()
+            for e in [e for e in self.queue if e.state == "queued" and e.deadline and now > e.deadline]:
+                e.error = (503, "queued %.0f s without a free slot (capacity %s, running %d, queued %d)" % (
+                    now - e.t_enq, self.capacity(), self.running, len(self.queue)))
+                if e.park and self.retry_grace > 0:  # keep the place for a retry (module docstring)
+                    e.state, e.parked_until = "parked", now + self.retry_grace
+                    self.gw.log("queue_parked", qid=e.qid, waited=e.wait_secs(), grace=self.retry_grace)
+                else:
                     self.queue.remove(e)
                     e.state, e.t_end = "expired", now
-                    self.gw.log("queue_dropped", qid=e.qid, reason="no retry within grace")
-                if now < self.pause_until:
-                    continue
-                cap = self.capacity()
-                while self.running < cap:
-                    # FIFO, except that a GPU create no node can take now is passed over (gateway.gpu_fits_now)
-                    e = next((x for x in self.queue if x.state == "queued" and self.gw.gpu_fits_now(x.spec)), None)
-                    if e is None:
-                        break
-                    self.queue.remove(e)
-                    e.state = "creating"
-                    self.running += 1
-                    self.changed_at = now
-                    self.order += 1
-                    self.gw.log("queue_admit", qid=e.qid, order=self.order, waited=e.wait_secs(),
-                                running=self.running, capacity=cap)
+                    self.gw.log("queue_expired", qid=e.qid, waited=e.wait_secs())
+                e.ev.set()
+            for e in [e for e in self.queue if e.state == "parked" and now > e.parked_until]:
+                self.queue.remove(e)
+                e.state, e.t_end = "expired", now
+                self.gw.log("queue_dropped", qid=e.qid, reason="no retry within grace")
+            if now < self.pause_until:
+                return
+            cap = self.capacity()
+            while self.running < cap:
+                # FIFO, except that a GPU create no node can take now is passed over (gateway.gpu_fits_now)
+                e = next((x for x in self.queue if x.state == "queued" and self.gw.gpu_fits_now(x.spec)), None)
+                if e is None:
+                    break
+                self.queue.remove(e)
+                e.state = "creating"
+                self.running += 1
+                self.changed_at = now
+                self.order += 1
+                self.gw.log("queue_admit", qid=e.qid, order=self.order, waited=e.wait_secs(),
+                            running=self.running, capacity=cap)
+                try:
                     threading.Thread(target=self._create, args=(e,), daemon=True).start()
+                except Exception:  # no thread for it: back to the head of the queue, slot released
+                    self.running = max(0, self.running - 1)
+                    e.state = "queued"
+                    self.queue.appendleft(e)
+                    self.pause_until = now + RETRY_PAUSE
+                    raise
 
     def _create(self, e):
         st, ct, data = self.gw.create(json.dumps(e.spec).encode())
