@@ -640,7 +640,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ("per user", "%d sandboxes at once, %d per day, %d command-minutes per day, %d new images per day" % (
                     cfg["user_concurrent"], cfg["user_per_day"], cfg["user_exec_sec_per_day"] // 60,
                     cfg["new_images_per_day"])),
-                ("network", "package hosts only (PyPI, Debian/Ubuntu, npm, GitHub, Hugging Face)")])
+                ("network", "package hosts only (PyPI, Debian/Ubuntu, npm, GitHub, Hugging Face, uv installer)")])
             base = html.escape(cfg["public_url"].rstrip("/"))
             note = ("<p style='background:#fff6d6;padding:.6rem .8rem'>You opened the API address in a browser. "
                     "<code>%s/api</code> (or <code>%s/api/v2</code> for SDK 2.x) is the value for "
