@@ -220,6 +220,11 @@ try:
     check("home_from_api_note", st == 200 and "You opened the API address" in page and "DAYTONA_API_URL" in page, st)
     st, page, _ = http_call(f_port, "GET", "/")
     check("home_plain_no_note", st == 200 and "You opened the API address" not in page, st)
+    c = http.client.HTTPConnection("127.0.0.1", f_port, timeout=30)
+    c.request("GET", "/")
+    raw = c.getresponse().read()
+    c.close()
+    check("home_page_is_raw_html_not_json_string", raw.startswith(b"<!doctype html>") and b'\\"' not in raw, raw[:80])
     check("home_og_tags", all(t in page for t in ('property="og:title"', 'property="og:description"',
                                                   'property="og:image" content="https://zhifei.li/open-daytona/'
                                                   'assets/social-preview.png"')), page[:400])

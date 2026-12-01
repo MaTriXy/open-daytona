@@ -596,7 +596,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, data, ctype="application/json", headers=None):
-        if not isinstance(data, bytes):
+        if isinstance(data, str):  # an HTML page; json.dumps would send it as a quoted string literal
+            data = data.encode()
+        elif not isinstance(data, bytes):
             data = json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
