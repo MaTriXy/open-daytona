@@ -214,8 +214,10 @@ def image_env(rootfs):
 
 
 def materialize_context(ctxdir, build_context, umask=0o022):
-    """build_context: {relative path: base64}. Refuses paths that escape ctxdir. Files get mode 0666 and directories
-    0777 less `umask` (sbxd.CONTEXT_UMASK); COPY keeps them."""
+    """build_context: {relative path: base64, or {"data": base64, "mode": file mode}}. Refuses paths that escape
+    ctxdir. Files get their given mode, else 0666, and directories 0777, less `umask` (sbxd.CONTEXT_UMASK); COPY keeps
+    them. A mode comes with contexts the Daytona SDK uploaded as tars (an executable script stays executable, as with
+    docker build)."""
     os.makedirs(ctxdir, exist_ok=True)
     root = os.path.realpath(ctxdir)
     for rel, data in (build_context or {}).items():
@@ -227,9 +229,12 @@ def materialize_context(ctxdir, build_context, umask=0o022):
         while d != root and d.startswith(root + os.sep):
             os.chmod(d, 0o777 & ~umask)
             d = os.path.dirname(d)
+        mode = 0o666
+        if isinstance(data, dict):
+            data, mode = data["data"], int(data.get("mode", 0o666)) & 0o777
         with open(p, "wb") as f:
             f.write(base64.b64decode(data))
-        os.chmod(p, 0o666 & ~umask)
+        os.chmod(p, mode & ~umask)
 
 
 # ---------------------------------------------------------------- tar helpers

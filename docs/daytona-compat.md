@@ -18,7 +18,7 @@ Not affiliated with or endorsed by Daytona Platforms, Inc. Daytona is a trademar
 ## What was tested
 
 `tests/daytona_sdk_test.py` drives the unmodified SDK's async client through every call marked tested below, against
-a gateway and a real node on a Linux VM, and checks each call's visible result: 21 of 21 checks pass with `daytona`
+a gateway and a real node on a Linux VM, and checks each call's visible result: 22 of 22 checks pass with `daytona`
 0.234.0 and 20 of 20 with `daytona` 2.3.0. With `DAYTONA_V0_API_URL` set and 2.3.0 installed, the test runs the 0.x
 checks through `AsyncDaytona().v0`, and 21 of 21 pass. That client ignores `DAYTONA_API_URL` and, without
 `DAYTONA_V0_API_URL`, connects to Daytona's own service. Other versions were not tested. The behavior column says what
@@ -38,6 +38,8 @@ found by its labels after a client-side create timeout, as Harbor's cleanup does
 |---|---|---|
 | `d.create(CreateSandboxFromImageParams(image=Image.base(ref), resources, labels, env_vars, auto_stop_interval))` | a pool sandbox from the image; `cpu`, `memory` and `disk` in GiB map to the pool's; `auto_stop_interval` minutes becomes the idle TTL, 0 meaning none; env vars apply to every command | yes |
 | `d.create(...image=Image.base(ref).run_commands(...))` | the Dockerfile is built by the pool's builder | yes |
+| `d.create(...image=Image.from_dockerfile(path))` with COPY sources, `add_local_file`, `add_local_dir` | the SDK uploads the local files to the gateway's S3 endpoint (`GET /object-storage/push-access`, then HEAD, PUT and multipart upload under `/api/object-storage/s3/`, kept in `--context-dir`); the create's `contextHashes` become the build's context, file modes kept. Over plain http the client imports `client/daytona_s3_http.py` first: the SDK's uploader refuses an http address otherwise | yes |
+| `Resources(gpu=N, gpu_type=[...])` | N GPUs of a listed type on one node, through gVisor's nvproxy ([design.md](design.md#gpus)); none free: queued; none in the pool: refused | with a fake node (`tests/gpu_test.py`); on a GPU node through Harbor (below) |
 | `d.get`, `d.list(ListSandboxesQuery(labels=...))`, `sandbox.delete()` | state `started`, `stopped`, or `error` if the sandbox was lost; list filters on all given labels and returns one page | yes |
 | `sandbox.stop()`, `sandbox.start()` | stop keeps the sandbox's files and ends the processes its commands started; start boots it again | yes |
 | `sandbox.set_autostop_interval()`, `set_ttl()` | accepted but not applied: the idle TTL is fixed at create | yes |
@@ -66,11 +68,30 @@ found by its labels after a client-side create timeout, as Harbor's cleanup does
 The v2 SDK also asks for an events-hub ticket and a sandbox access token. Both answer 501 here; the SDK then polls and
 uses the API key, and the tests pass that way.
 
+### Harbor
+
 Harbor's Daytona environment, read from its source, makes these calls for a single-container task: create from an
 image or a Dockerfile, a session per command with async polling and separate stdout and stderr, file upload and
 download, file info and listing, list by labels, stop and delete, and every minute a keepalive that calls
 `refresh_activity()` and re-arms the TTL with `set_ttl()`. All are among the tested 0.x calls. Its SSH-access and
 network-settings calls are not supported.
+
+For tasks that build an image from local files or ask for GPUs, run Harbor with `client/harbor_env.py` in place of
+`-e daytona`:
+
+```bash
+export DAYTONA_API_URL=http://<gateway>:8790/api DAYTONA_API_KEY=$(cat <token file>)
+PYTHONPATH=<open-daytona>/client harbor run -e harbor_env:OpenDaytonaEnvironment -p <task> -a <agent> ...
+```
+
+It is Harbor's own Daytona environment with two changes: it imports `daytona_s3_http.py`, so the separate verifier
+(`[verifier] environment_mode = "separate"`, built from `tests/Dockerfile` with COPY sources) and any
+`environment/Dockerfile` with local files build over plain http; and a task whose `docker-compose.yaml` only sizes
+`/dev/shm` and reserves NVIDIA GPUs for its one service `main` runs as a direct sandbox, with that shm size, instead
+of Harbor's Docker-in-Docker compose mode, which refuses GPUs. `--ek gpu_types=H100,H200` replaces a task's
+`gpu_types`. Harbor 0.25.0's `daytona` extra resolves to `daytona` 2.x, whose package root no longer exports what
+Harbor's Daytona environment imports, so that environment reports the extra as missing: install `daytona<1` beside it
+(tested: 0.234.0).
 
 ## Harbor on Terminal-Bench 2.0
 
@@ -123,6 +144,10 @@ The 15 tasks that did not pass:
   `SBX_DAEMON_ARGS`.
 - Log streaming: the pool's `/v1` API returns a command's output when the command ends, so the 0.x WebSocket and the
   v2 SSE stream both deliver the whole output at that point.
+- Build contexts: the SDK archives each COPY source, relative to the Dockerfile's directory, as a tar and uploads it
+  to S3 under its md5, after a HEAD that skips one already there. The gateway serves that S3 subset itself, checking
+  the session token push-access handed out (the SDK's SigV4 signature is not checked), and turns the tars of a
+  create's `contextHashes` into the build context, each file with its mode.
 - Admission: with the gateway's CPU admission on (the default), every SDK create gets a queue id ("q...") that names
   the sandbox from then on. A create is held up to 25 s (2.x: up to `wait_seconds`) and then answers with its current
   state; the SDK polls on. Queued creates appear in `list`/`search` with their labels, so they can be found and
@@ -133,13 +158,11 @@ The 15 tasks that did not pass:
 Calls the layers do not implement answer HTTP 501 with the call's name, which SDK 0.x raises as `DaytonaError` and
 2.x as `NotSupportedError`. In particular:
 
-- images with local files: `Image.from_dockerfile` with `COPY` of local files or `add_local_file` in 0.x, where the
-  SDK uploads the context to S3 over HTTPS and its S3 client refuses plain HTTP (the test checks the error), and an
-  `ImageBuilder` with local files in 2.x. The pool's own `/v1` API takes a build context inline;
+- images with local files through 2.x (`ImageBuilder` with local files); 0.x uploads them as described above;
 - snapshots, volumes, preview links and inbound ports, SSH access, PTY sessions, LSP, git helpers, the code
   interpreter, computer use, file search and replace, permissions, network-policy changes, pause and resume, fork,
   resize, organizations and API keys;
-- GPU sandboxes, which are refused at create.
+- GPUs through 2.x: the v2 layer does not map a GPU request.
 
 ## Differences in behavior
 

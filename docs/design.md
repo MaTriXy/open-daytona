@@ -113,6 +113,42 @@ Not supported: more than one FROM stage, `ADD <url>`, archive auto-extraction, z
 
 Cold builds are the slow part of a create: 15–70 s uncontended, p50 93 s and p90 247 s with 12 at a time per node.
 
+## GPUs
+
+A node daemon hands out the NVIDIA GPUs it can open (`--gpus auto`, the default): on a Slurm node with
+`ConstrainDevices=yes`, the device nodes `/dev/nvidia<N>` of its job's allocation and no others, so a pilot
+submitted with `--gres=gpu:k` serves exactly k GPUs. `--gpus 0,3` narrows the set, `--gpus none` turns GPUs off; on
+a host with no device constraint (a workstation, a shared GPU box), `auto` means every GPU the user can open, so name
+them. The node's type (`--gpu-type`, else from `nvidia-smi`, mapped to the Daytona SDK's names: H100, H200, ...) is
+what a create's `gpu_type` must include.
+
+A create with `gpu=N` takes N free GPUs for the sandbox's whole life and runs it under `runsc --nvproxy`
+(sbxd/gpu.py builds the spec):
+
+1. The sandbox's OCI spec lists `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools` and its own
+   `/dev/nvidia<N>` as devices. That list is how nvproxy learns which GPUs the sandbox may use, so `nvidia-smi` and
+   CUDA inside it see only those.
+2. The host driver's user-space libraries (`libcuda`, `libnvidia-ml`, `libnvidia-ptxjitcompiler`, `libnvidia-nvvm`,
+   ..., found through the host's ldconfig cache) are bound read-only into the image's library directory under every
+   name ldconfig lists, and `nvidia-smi` into `/usr/bin`; `ldconfig` then runs in the sandbox. Docker's NVIDIA runtime
+   does the same through a root hook; here they are plain bind mounts, so it needs no privilege.
+3. runsc stays root of the daemon's user namespace, with no cgroups, as for every sandbox. nvproxy opens the host
+   device nodes from there; the device files' own mode (0666 on common setups) and the job's device constraint decide
+   what it may open.
+
+The image's CUDA runtime must be one the host driver supports, as under Docker. nvproxy supports a list of driver
+versions (`runsc nvproxy list-supported-drivers`); a driver newer than the installed runsc knows needs a newer
+gVisor release (`GVISOR_RELEASE=<release> sbxd/install_runsc.sh --upstream <dir>`), or
+`--nvproxy-flags=--nvproxy-allow-unsupported-driver` at your own risk. `--nvproxy-flags` passes any other runsc flag
+to GPU sandboxes. A GPU sandbox cannot be stopped: gVisor's checkpoint does not cover nvproxy.
+
+Measured on one H200 node of a Slurm cluster (driver 615.71.10, gVisor release-20261123.2, a 1-GPU allocation of an
+8-GPU node): in the sandbox, `nvidia-smi -L` lists that one H200, `torch.cuda.device_count()` is 1 with torch 2.5.1
+(CUDA 12.1), and a bf16 8192x8192 matmul runs 50 times in 0.18 s.
+
+`/dev/shm` is a 64 MiB tmpfs, as Docker gives it, for every sandbox; `shm_mb` sizes it (Docker's `--shm-size`;
+PyTorch data loaders need more than 64 MiB).
+
 ## Shared image cache
 
 With `--shared-cache DIR` on a filesystem every node mounts, an image is built once for the whole pool.

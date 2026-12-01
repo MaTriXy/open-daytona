@@ -53,7 +53,8 @@ version 0.234.0 and **20 of 20** at 2.3.0.
 
 ## About
 
-open-daytona turns a cluster's CPU nodes into a sandbox service through three designs:
+open-daytona turns a cluster's nodes into a sandbox service, CPU nodes for most sandboxes and NVIDIA GPU nodes for those
+that ask for GPUs ([design.md](docs/design.md#gpus)), through three designs:
 
 1. **gVisor with no privileges.** [gVisor](https://gvisor.dev) is a kernel written in Go that runs in user space and
    serves each sandbox's system calls. The node daemon re-executes itself under `unshare -Ur`, so gVisor's runtime,
@@ -163,7 +164,7 @@ and its CPU is a set of pinned cores; creates beyond the pool's CPU capacity wai
 
 - [No inbound ports](docs/known-gaps.md#no-inbound-ports), so no preview links.
 - [No Docker-in-Docker](docs/known-gaps.md#no-docker-in-docker), so no docker compose tasks.
-- [No GPU sandboxes](docs/known-gaps.md#no-gpu-sandboxes).
+- [GPU sandboxes](docs/known-gaps.md#gpu-sandboxes-nvidia-one-node-no-stop): NVIDIA only, through gVisor's nvproxy; all of a sandbox's GPUs on one node; no stop and start.
 - [CPU is limited by core pinning](docs/known-gaps.md#cpu-is-limited-by-core-pinning), with no quota: a sandbox can use idle neighbors' cores.
 - [The memory limit is polled](docs/known-gaps.md#memory-limit-is-polled) and can overshoot; fork-heavy tasks need more memory.
 - [Dockerfiles](docs/known-gaps.md#dockerfile-coverage): one FROM stage, and a few instructions unsupported.

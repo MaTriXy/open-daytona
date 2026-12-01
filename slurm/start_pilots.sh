@@ -7,6 +7,8 @@
 # not read from the config) is excluded on top of SBX_EXCLUDE (slurm/autoscale.py uses both).
 # Config: open-daytona.env (SBX_PARTITION, SBX_TIME, SBX_EXCLUDE, ...). SBX_PREBUILD=<jsonl of task rows, or a directory
 # of specs, readable on the nodes> makes each pilot prebuild those images before it takes creates.
+# GPU pilots: SBX_GRES=gpu:2 (or gpu:<type>:2) asks each pilot for GPUs, which its daemon hands to GPU sandboxes; with
+# SBX_RUNSC_DIR=<dir holding runsc and gvisor-bin> for a runsc whose nvproxy supports the nodes' driver (docs/slurm.md).
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 [ $# -gt 0 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
@@ -19,7 +21,7 @@ for s in "$@"; do
   part=${part:-$SBX_PARTITION} time=${time:-$SBX_TIME}
   excl=$SBX_EXCLUDE${SBX_EXCLUDE_ADD:+${SBX_EXCLUDE:+,}$SBX_EXCLUDE_ADD}
   sbatch --parsable --export=ALL,SBX_HOME="$SBX_HOME",SBX_PREBUILD="${SBX_PREBUILD:-}" -J "$SBX_JOB_NAME-$slot" \
-    -c "$cores" --mem="${mem}G" -t "$time" ${part:+-p "$part"} \
+    -c "$cores" --mem="${mem}G" -t "$time" ${part:+-p "$part"} ${SBX_GRES:+--gres="$SBX_GRES"} \
     ${excl:+--exclude="$excl"} -N 1 --signal=B:USR1@300 \
     -o "$SBX_LOGS/pilot-%j.out" "$SBX_HOME/slurm/pilot.sh" "$slot"
 done

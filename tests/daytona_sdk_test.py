@@ -131,17 +131,22 @@ async def suite_v0(via_root=False):
     check("create_from_dockerfile", r.result.strip() == "built-by-dockerfile", repr(r.result))
     await sb2.delete()
 
-    # an Image with local files is refused with a clear error (the SDK uploads contexts to S3 over HTTPS)
+    # an Image with local files: the SDK uploads them to the gateway's S3 endpoint (over http only with
+    # client/daytona_s3_http.py, which this imports), and the pool builds the Dockerfile with them
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client"))
+    import daytona_s3_http
+    daytona_s3_http.patch()
     ctx = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tmp", "ctx-%s" % tag)
-    os.makedirs(ctx, exist_ok=True)
-    open(os.path.join(ctx, "f.txt"), "w").write("x")
-    open(os.path.join(ctx, "Dockerfile"), "w").write("FROM debian:bookworm-slim\nCOPY f.txt /f.txt\n")
-    try:
-        await d.create(CreateSandboxFromImageParams(image=Image.from_dockerfile(os.path.join(ctx, "Dockerfile"))),
-                       timeout=120)
-        check("build_context_refused", False)
-    except DaytonaError as e:
-        check("build_context_refused", "not supported" in str(e), str(e)[:160])
+    os.makedirs(os.path.join(ctx, "sub"), exist_ok=True)
+    open(os.path.join(ctx, "f.txt"), "w").write("from-context")
+    open(os.path.join(ctx, "sub", "run.sh"), "w").write("#!/bin/sh\necho ran\n")
+    os.chmod(os.path.join(ctx, "sub", "run.sh"), 0o755)
+    open(os.path.join(ctx, "Dockerfile"), "w").write("FROM debian:bookworm-slim\nCOPY f.txt /f.txt\nCOPY sub/ /opt/sub/\n")
+    sb3 = await d.create(CreateSandboxFromImageParams(image=Image.from_dockerfile(os.path.join(ctx, "Dockerfile")),
+                                                      labels=labels), timeout=900)
+    r = await sb3.process.exec("cat /f.txt; echo; /opt/sub/run.sh", timeout=30)
+    check("build_context", r.result.split() == ["from-context", "ran"], repr(r.result))
+    await sb3.delete()
     await root.close()
 
 

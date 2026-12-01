@@ -27,6 +27,18 @@
 5. Point clients at it: `SBX_URL=http://<address>:8790`; for Daytona SDK 0.x `DAYTONA_API_URL=http://<address>:8790/api`,
    for 2.x `DAYTONA_V2_API_URL=http://<address>:8790/api/v2`, and `DAYTONA_API_KEY=<token>` for either.
 
+GPU pilots: set `SBX_GRES` (e.g. `gpu:2` or `gpu:h100:2`) in `open-daytona.env` and each pilot asks for those GPUs;
+its daemon hands them to sandboxes created with `gpu=N`. The cluster's Slurm must constrain devices
+(`ConstrainDevices=yes`, the usual setting), which is what keeps the daemon to its own GPUs. Point `SBX_RUNSC_DIR` at
+a runsc whose nvproxy supports the nodes' driver (`<dir>/runsc nvproxy list-supported-drivers`, against the driver
+version in `/proc/driver/nvidia/version`), installed with
+`GVISOR_RELEASE=<release> bash sbxd/install_runsc.sh --upstream $SBX_HOME/gpu` (then `SBX_RUNSC_DIR=$SBX_HOME/gpu/bin`).
+Run GPU pilots as their own pool (its own `SBX_CONFIG`, `SBX_JOB_NAME` and registry) or beside CPU pilots in one: the
+gateway sends creates without GPUs to nodes without GPUs while it can. Compute nodes without internet access get their
+images from the shared cache: build or pull them once where there is internet (`POST /v1/prebuild` on a daemon there
+with the same `--shared-cache`), and a Dockerfile built on a node (a Harbor separate verifier) starts from its cached
+FROM image.
+
 Operations: `slurm/reload_daemon.sh <job>` loads new daemon code into a running pilot without losing its sandboxes;
 `slurm/stop_pilots.sh <job>...` packs each pilot's node-local logs and records and cancels it; `slurm/set_mem_limit.sh` changes the memory
 limit on running pilots; `POST /v1/prebuild` builds a task list's images on every node ahead of time.

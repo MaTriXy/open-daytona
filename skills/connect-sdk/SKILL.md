@@ -29,8 +29,14 @@ Make existing sandbox code run against the pool, changing configuration rather t
 `.fs.`, `create_session`, `v2.`).
 
 **Check**: every call found is listed in `docs/daytona-compat.md`. List the ones that are not, with file and line:
-they answer HTTP 501 here (images with local files, snapshots, volumes, preview links, PTY sessions, GPU sandboxes,
-...). Stop and report them if the harness cannot run without them.
+they answer HTTP 501 here (snapshots, volumes, preview links, PTY sessions, ...). Stop and report them if the
+harness cannot run without them. Images with local files (a Dockerfile with COPY sources) and GPUs work with SDK 0.x;
+over plain http the client must import `client/daytona_s3_http.py` first (step 2).
+
+**Harbor**: use `client/harbor_env.py` in place of `-e daytona` (`docs/daytona-compat.md`, "Harbor"). It imports that
+module and also runs a task whose `docker-compose.yaml` only sizes `/dev/shm` and reserves NVIDIA GPUs as a direct
+sandbox. Harbor 0.25.0 installs the newest `daytona` (2.x), which Harbor's Daytona environment cannot import: pin
+`daytona<1`.
 
 ### 2. Point it at the gateway
 
@@ -51,7 +57,7 @@ In the harness's environment, from this repository:
 python tests/daytona_sdk_test.py
 ```
 
-**Check**: every line says PASS and it exits 0 (21 checks for 0.x, 20 for 2.x at the tested versions 0.234.0 and
+**Check**: every line says PASS and it exits 0 (22 checks for 0.x, 20 for 2.x at the tested versions 0.234.0 and
 2.3.0). Another SDK version may differ; report its exact version and any FAIL line in full.
 
 ### 4. Run the harness on a few tasks

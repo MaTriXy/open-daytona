@@ -11,13 +11,16 @@ directory, exported variables, functions) is saved in the sandbox after each com
 (session_cmd), so it survives gateway and daemon restarts and stop/start.
 Python 3.9+, standard library only.
 """
-import base64, collections, email.parser, email.policy, hashlib, json, re, shlex, struct, threading, time, \
-    urllib.parse, uuid
+import base64, collections, email.parser, email.policy, hashlib, hmac, io, json, os, re, shlex, struct, tarfile, \
+    threading, time, urllib.parse, uuid
+from xml.etree import ElementTree
 
 ENV_LABEL = "open-daytona.env"      # reserved label: JSON of the sandbox env vars given at create
 NAME_LABEL = "open-daytona.name"    # reserved label: the name given at create
 QID_LABEL = "open-daytona.qid"      # reserved label: the queue id a sandbox was created under (admission.py)
+SHM_LABEL = "open-daytona.shm_mb"   # label a client may set: /dev/shm size in MiB (Docker's --shm-size)
 HIDDEN = (ENV_LABEL, NAME_LABEL, QID_LABEL)
+CONTEXT_MAX_BYTES = 512 << 20        # largest build context (all its files, uncompressed) a create may carry
 CREATE_HOLD = 25.0                   # longest a create request is held waiting for a queued sandbox
 NO_TIMEOUT = 7 * 86400               # a Daytona command without a timeout; /v1 requires one
 SEP = "\n__open_daytona_stderr_%s__\n"
@@ -150,7 +153,8 @@ def resolve(gw, sid):
 def entry_desc(e):
     """A describe()-like record for a create still in the admission queue, from its request."""
     sp = e.spec
-    return {"id": e.qid, "labels": sp.get("labels") or {}, "cpu": sp.get("cpu"), "memory_gb": sp.get("memory"),
+    return {"id": e.qid, "labels": sp.get("labels") or {}, "cpu": sp.get("cpu"), "gpu": sp.get("gpu"),
+            "memory_gb": sp.get("memory"),
             "disk_gb": sp.get("disk_gb"), "image": sp.get("image"), "created": e.t_enq, "last_active": e.t_enq,
             "network_block_all": sp.get("network_block_all"),
             "lost": e.error[1] if e.error and e.state == "failed" else None}
@@ -169,7 +173,7 @@ def _dto(desc, toolbox_url, state="started"):
         "id": public_id(desc), "organizationId": "open-daytona", "name": (desc.get("labels") or {}).get(NAME_LABEL) or public_id(desc),
         "snapshot": desc.get("image"), "user": "root", "env": _sandbox_env(desc), "labels": labels,
         "public": False, "networkBlockAll": bool(desc.get("network_block_all")), "kvm": False, "target": "local",
-        "cpu": int(desc.get("cpu") or 1), "gpu": 0, "memory": int(desc.get("memory_gb") or 1),
+        "cpu": int(desc.get("cpu") or 1), "gpu": int(desc.get("gpu") or 0), "memory": int(desc.get("memory_gb") or 1),
         "disk": int(desc.get("disk_gb") or 1), "state": state, "desiredState": state,
         "errorReason": desc.get("lost"), "recoverable": False,
         "createdAt": _iso(desc.get("created")), "updatedAt": _iso(desc.get("last_active")),
@@ -182,16 +186,25 @@ def _dto(desc, toolbox_url, state="started"):
 
 def _create(gw, body, toolbox_url):
     b = json.loads(body or b"{}")
-    if int(b.get("gpu") or 0) > 0:
-        return _err(400, "GPU sandboxes are not supported")
     if b.get("volumes"):
         return _err(400, "volumes are not supported")
     bi = b.get("buildInfo") or {}
-    if bi.get("contextHashes"):
-        return _err(501, "build contexts (Image with local files) are not supported; use a registry image or a "
-                         "Dockerfile without local COPY/ADD sources")
     spec = {"cpu": int(b.get("cpu") or 1), "memory": int(b.get("memory") or 1), "disk_gb": int(b.get("disk") or 3),
             "network_block_all": bool(b.get("networkBlockAll")), "request_id": uuid.uuid4().hex}
+    if int(b.get("gpu") or 0) > 0:  # placed on a node with that many free GPUs of a type in gpuType (gateway.py)
+        spec["gpu"] = int(b["gpu"])
+        if b.get("gpuType"):
+            spec["gpu_type"] = b["gpuType"] if isinstance(b["gpuType"], list) else [b["gpuType"]]
+    try:
+        if int((b.get("labels") or {}).get(SHM_LABEL) or 0) > 0:
+            spec["shm_mb"] = int(b["labels"][SHM_LABEL])
+    except ValueError:
+        return _err(400, "label %s must be a number of MiB" % SHM_LABEL)
+    if bi.get("contextHashes"):  # the files the SDK uploaded through the S3 endpoint below
+        try:
+            spec["build_context"] = context_files(gw, bi["contextHashes"])
+        except CompatError as e:
+            return _err(e.status, str(e))
     if bi.get("dockerfileContent"):
         spec["dockerfile"] = bi["dockerfileContent"]
     elif b.get("snapshot"):
@@ -271,9 +284,11 @@ def main_api(gw, method, parts, query, body, toolbox_url):
         return _create(gw, body, toolbox_url)
     if parts in (["sandbox"], ["sandbox", "paginated"]) and method == "GET":
         return _list(gw, query, toolbox_url)
-    if parts == ["object-storage", "push-access"]:
-        return _err(501, "build contexts (Image with local files) are not supported; use a registry image or a "
-                         "Dockerfile without local COPY/ADD sources")
+    if parts == ["object-storage", "push-access"] and method == "GET":
+        # where the SDK uploads an Image's local files: this gateway's own S3 endpoint (s3_handle)
+        return _ok({"accessKey": "open-daytona", "secret": "open-daytona", "sessionToken": s3_token(gw),
+                    "storageUrl": toolbox_url[:-len("/toolbox")] + "/object-storage/s3", "organizationId": "open-daytona",
+                    "bucket": "contexts", "region": "us-east-1"})
     if len(parts) >= 2 and parts[0] == "sandbox":
         sid, e = resolve(gw, parts[1])
         sub = parts[2:]
@@ -604,3 +619,131 @@ def handle(gw, method, raw_path, headers, body, public_url):
         return main_api(gw, method, parts, query, body, toolbox_url)
     except CompatError as e:
         return _err(e.status, str(e))
+
+
+# ---------------------------------------------------------------- build contexts (S3 subset)
+# The SDK uploads each local file or directory an Image copies (Image.from_dockerfile's COPY sources,
+# add_local_file, add_local_dir) as a tar to S3, at <organization>/<md5>/context.tar, with the credentials
+# GET /object-storage/push-access gives it, and lists the md5s in the create's buildInfo.contextHashes. This gateway is
+# that S3: s3_handle serves the calls the SDK's object store makes (HEAD, PUT, multipart upload) under
+# /api/object-storage/s3/<bucket>/<key>, authenticated by the session token push-access handed out (the SDK signs
+# with AWS SigV4, which is not checked). The tars land under --context-dir; a create naming them gets their files as
+# the /v1 build_context. The SDK's object store refuses a plain-http endpoint (it never sets allow_http): over http the
+# client needs client/harbor_env.py (Harbor) or the same allow_http patch; behind https it works unmodified.
+
+def s3_token(gw):
+    return hmac.new(gw.token.encode(), b"open-daytona-s3", hashlib.sha256).hexdigest()
+
+
+def s3_authorized(gw, headers):
+    return hmac.compare_digest((headers.get("x-amz-security-token") or "").encode(), s3_token(gw).encode())
+
+
+def _context_dir(gw):
+    return os.path.expanduser(gw.a.context_dir)
+
+
+def _obj_path(gw, key):
+    parts = [p for p in key.split("/") if p]
+    if not parts or any(p in (".", "..") or not re.match(r"^[A-Za-z0-9._-]+$", p) for p in parts):
+        raise CompatError(400, "bad object key")
+    return os.path.join(_context_dir(gw), "objects", *parts)
+
+
+def _xml(root, **fields):
+    body = "".join("<%s>%s</%s>" % (k, v, k) for k, v in fields.items())
+    return 200, "application/xml", ('<?xml version="1.0" encoding="UTF-8"?><%s>%s</%s>' % (root, body, root)).encode(), {}
+
+
+def _s3_err(status, code):
+    return status, "application/xml", ("<Error><Code>%s</Code></Error>" % code).encode(), {}
+
+
+def s3_handle(gw, method, raw_path, headers, body):
+    """-> (status, content type, body, {"headers": {...}}) for /api/object-storage/s3/<bucket>/<key>."""
+    u = urllib.parse.urlparse(raw_path)
+    parts = [urllib.parse.unquote(p) for p in u.path.split("/") if p][3:]  # drop api, object-storage, s3
+    query = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
+    if len(parts) < 2:
+        return _s3_err(400, "InvalidRequest")
+    try:
+        path = _obj_path(gw, "/".join(parts[1:]))
+    except CompatError:
+        return _s3_err(400, "InvalidObjectName")
+    up_dir = os.path.join(_context_dir(gw), "uploads")
+    if method in ("HEAD", "GET") and not query:
+        if not os.path.isfile(path):
+            return _s3_err(404, "NoSuchKey")
+        st = os.stat(path)
+        hdrs = {"ETag": '"%x-%x"' % (st.st_size, int(st.st_mtime)), "Last-Modified": time.strftime(
+            "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(st.st_mtime))}
+        if method == "HEAD":
+            hdrs["Content-Length"] = str(st.st_size)
+            return 200, "application/octet-stream", b"", {"headers": hdrs}
+        return 200, "application/octet-stream", open(path, "rb").read(), {"headers": hdrs}
+    if method == "PUT" and not query:
+        _write_atomic(path, body or b"")
+        return 200, "application/xml", b"", {"headers": {"ETag": '"%s"' % hashlib.md5(body or b"").hexdigest()}}
+    if method == "POST" and "uploads" in query:
+        uid = uuid.uuid4().hex
+        os.makedirs(os.path.join(up_dir, uid), exist_ok=True)
+        return _xml("InitiateMultipartUploadResult", Bucket=parts[0], Key="/".join(parts[1:]), UploadId=uid)
+    uid = query.get("uploadId", "")
+    if not re.match(r"^[0-9a-f]{32}$", uid) or not os.path.isdir(os.path.join(up_dir, uid)):
+        return _s3_err(404, "NoSuchUpload")
+    if method == "PUT" and query.get("partNumber", "").isdigit():
+        _write_atomic(os.path.join(up_dir, uid, "%05d" % int(query["partNumber"])), body or b"")
+        return 200, "application/xml", b"", {"headers": {"ETag": '"%s"' % hashlib.md5(body or b"").hexdigest()}}
+    if method == "POST":  # complete: the parts in the order the request lists them
+        nums = [int(e.text) for e in ElementTree.fromstring(body or b"<x/>").iter() if e.tag.endswith("PartNumber")]
+        tmp = path + ".%s.tmp" % uid
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "wb") as out:
+            for n in nums:
+                with open(os.path.join(up_dir, uid, "%05d" % n), "rb") as f:
+                    out.write(f.read())
+        os.rename(tmp, path)
+        _rmtree(os.path.join(up_dir, uid))
+        return _xml("CompleteMultipartUploadResult", Bucket=parts[0], Key="/".join(parts[1:]), ETag='"%s"' % uid)
+    if method == "DELETE":
+        _rmtree(os.path.join(up_dir, uid))
+        return 204, "application/xml", b"", {}
+    return _s3_err(400, "InvalidRequest")
+
+
+def _write_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".%s.tmp" % uuid.uuid4().hex
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.rename(tmp, path)
+
+
+def _rmtree(d):
+    import shutil
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def context_files(gw, hashes):
+    """The uploaded tars of these context hashes -> /v1 build_context {path: {"data": base64, "mode": mode}}, paths
+    relative to the Dockerfile's directory as the SDK archived them. Directories and links are not carried (COPY of a
+    directory copies the files in it)."""
+    out, total = {}, 0
+    for h in hashes:
+        if not re.match(r"^[0-9a-f]{32}$", str(h)):
+            raise CompatError(400, "bad context hash %r" % h)
+        p = _obj_path(gw, "open-daytona/%s/context.tar" % h)
+        if not os.path.isfile(p):
+            raise CompatError(400, "build context %s was not uploaded to this gateway" % h)
+        with tarfile.open(p) as tf:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                name = m.name.lstrip("/")
+                while name.startswith("./"):
+                    name = name[2:]
+                total += m.size
+                if total > CONTEXT_MAX_BYTES:
+                    raise CompatError(413, "build context over %d MB" % (CONTEXT_MAX_BYTES >> 20))
+                out[name] = {"data": base64.b64encode(tf.extractfile(m).read()).decode(), "mode": m.mode & 0o777}
+    return out

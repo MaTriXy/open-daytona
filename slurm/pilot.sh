@@ -45,8 +45,9 @@ fi
 # pinned copy of the code and runsc for this job: edits on the shared filesystem never reach a running pilot
 mkdir -p "$CODE"
 cp "$SBX_HOME"/sbxd/*.py "$CODE"/   # every module: sbxd.py starts egressproxy.py, netproxy.py and memenforce.py from here
-cp "$SBX_HOME"/bin/runsc "$RUNSC"
-cp -r "$SBX_HOME"/bin/gvisor-bin "$JOBD"/   # runsc execs its sentry and netgofer from gvisor-bin/ beside it
+RUNSC_DIR=${SBX_RUNSC_DIR:-$SBX_HOME/bin}    # GPU pilots: a runsc whose nvproxy supports the node's driver
+cp "$RUNSC_DIR"/runsc "$RUNSC"
+cp -r "$RUNSC_DIR"/gvisor-bin "$JOBD"/      # runsc execs its sentry and netgofer from gvisor-bin/ beside it
 cp -r "$SBX_HOME"/bin/tools "$JOBD"/        # static busybox for the image builder (copy, tar inside the build sandbox)
 log "code sha256: $(cat "$CODE"/*.py | sha256sum | cut -c1-16) runsc $(sha256sum "$RUNSC" | cut -c1-16)"
 

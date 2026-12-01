@@ -10,17 +10,24 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
 
 | method and path | body / query | returns |
 |---|---|---|
-| `POST /v1/sandboxes` | `image` or `dockerfile` (+ `build_context`), `cpu`, `memory` (GiB), `disk_gb`, `labels`, `network_block_all`, `idle_ttl_sec`, `ttl_sec`, `request_id`, `workdir` (where commands start; default the image's WORKDIR, else the image user's home), `queue_timeout_sec` (gateway) | the sandbox (below) plus `build_secs`, `start_secs`, `cached` |
+| `POST /v1/sandboxes` | `image` or `dockerfile` (+ `build_context`), `cpu`, `memory` (GiB), `disk_gb`, `labels`, `network_block_all`, `idle_ttl_sec`, `ttl_sec`, `request_id`, `workdir` (where commands start; default the image's WORKDIR, else the image user's home), `gpu` (GPUs, default 0), `gpu_type` (a type name or a list of them, e.g. `["H100", "H200"]`; default any), `shm_mb` (size of `/dev/shm`, default 64), `queue_timeout_sec` (gateway) | the sandbox (below) plus `build_secs`, `start_secs`, `cached` |
 | `GET /v1/sandboxes[?label=k=v]` | | `{"sandboxes": [...]}` |
 | `DELETE /v1/sandboxes?label=k=v` | | `{"deleted": [ids]}` |
-| `GET /v1/sandboxes/<id>` | | the sandbox: `id`, `image_key`, `labels`, `cpu`, `memory_gb`, `disk_gb`, `cpus`, `created`, `last_active`, `workdir`, `lost`, `stopped`, `running_execs`, `oom_kills`, memory figures |
+| `GET /v1/sandboxes/<id>` | | the sandbox: `id`, `image_key`, `labels`, `cpu`, `memory_gb`, `disk_gb`, `cpus`, `gpu`, `gpu_type`, `created`, `last_active`, `workdir`, `lost`, `stopped`, `running_execs`, `oom_kills`, memory figures |
 | `DELETE /v1/sandboxes/<id>` | | `{"deleted": true}` |
 | `POST /v1/sandboxes/<id>/heartbeat` | | `{"ok": true}` |
 | `POST /v1/sandboxes/<id>/stop` | | the sandbox, `stopped: true`: checkpointed to the node's disk, the processes its commands started ended, its files kept |
 | `POST /v1/sandboxes/<id>/start` | | the sandbox, restored from its checkpoint |
 
-- `build_context` is `{relative path: base64 content}`; COPY and ADD read from it. Context files get mode 0664 and
-  directories 0775, the modes hosted sandbox images show for COPYed files.
+- `build_context` is `{relative path: base64 content}`, or `{relative path: {"data": base64, "mode": mode}}`; COPY and
+  ADD read from it. Context files get their `mode`, else 0664, and directories 0775, less the group-write bit's
+  complement (umask 002): the modes hosted sandbox images show for COPYed files. The Daytona layer passes the modes of
+  the files the SDK uploaded, so an executable script stays executable.
+- `gpu`: the sandbox gets that many of its node's GPUs to itself, through gVisor's nvproxy, with the host driver's
+  libraries bound in (`nvidia-smi` and CUDA work as under Docker's NVIDIA runtime). Through the gateway it goes to a
+  node with that many free GPUs of a type in `gpu_type`; it waits in the admission queue while none has them free
+  (without holding up the creates behind it) and gets 422 when no live node has that many of such GPUs at all. A GPU
+  sandbox cannot be stopped (409). [design.md](design.md#gpus) says how it works.
 - `request_id` makes a create idempotent: a retried create returns the same sandbox, and a retry while it is queued
   waits on the same queue entry. The gateway keeps a retried create on the node it first went to.
 - Through the gateway, a create beyond the pool's CPU capacity waits in the admission queue ([semantics.md](semantics.md))
@@ -60,7 +67,7 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
 
 | method and path | body | returns |
 |---|---|---|
-| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state, `n_stopped`, `arch`, `env_outside`, `image_key_extra` (`--image-key-extra`, or null), `set_id` (`--set-id`, or null). Gateway: every live node's health (with `drain`: its registry entry says drain, so it gets no new creates) plus totals, and `admission`: `cores_per_sandbox`, `cores` (live nodes' sandbox cores), `capacity` (floor of the cores of undrained nodes / `cores_per_sandbox`, plus the sandboxes on drained ones), `running` (counting creates in flight), `creating` (creates in flight), `queued`, `parked` (timed-out creates holding their place for a retry), `oldest_wait_secs` |
+| `GET /v1/health` | | daemon: its capacity, image keys, warming/draining state, `n_stopped`, `arch`, `env_outside`, `image_key_extra` (`--image-key-extra`, or null), `set_id` (`--set-id`, or null), `gpus`, `gpus_free`, `gpu_type`. Gateway: every live node's health (with `drain`: its registry entry says drain, so it gets no new creates) plus totals, and `admission`: `cores_per_sandbox`, `cores` (live nodes' sandbox cores), `capacity` (floor of the cores of undrained nodes / `cores_per_sandbox`, plus the sandboxes on drained ones), `running` (counting creates in flight), `creating` (creates in flight), `queued`, `parked` (timed-out creates holding their place for a retry), `oldest_wait_secs` |
 | `GET /v1/stats` (daemon) | | per-sandbox memory, time-averaged and peak |
 | `POST /v1/prebuild` | `{"path": <jsonl of task rows, or a directory of *.json specs>}` | starts building or importing every image listed; a node takes no creates until it is done |
 
@@ -71,7 +78,7 @@ The gateway also serves a Daytona-SDK compatibility layer under `/api`; see [day
 | 400 | bad request | fix the request |
 | 401 | wrong or missing token | |
 | 404 | no such sandbox, command or file | |
-| 409 | the sandbox is stopped | start it |
+| 409 | the sandbox is stopped; stop of a GPU sandbox | start it |
 | 410 | the sandbox or its node is gone | drop the rollout |
-| 422 | image build failed (cached for 10 minutes; the message has the build log's tail) | do not retry |
+| 422 | image build failed (cached for 10 minutes; the message has the build log's tail); no live node has the GPUs asked for | do not retry |
 | 502, 503 | no capacity, node warming or draining, node slow or unreachable, admission queue timeout (`queue_timeout: true`) | retry with backoff (same `request_id` / `exec_id`) |

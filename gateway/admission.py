@@ -3,7 +3,8 @@
 Why: with too many sandboxes per core, timing-sensitive tests fail and RL rewards drift away from what a hosted
 sandbox gives (measured: ~0.19 core per sandbox drifted, ~0.8 core per sandbox matched). Each running sandbox takes
 one slot whatever it requested: the measured threshold is per sandbox, and counting keeps the queue strictly FIFO
-with no head-of-line blocking by large requests. A sandbox holds its slot from admission until it is deleted or
+with no head-of-line blocking by large requests. A create asking for GPUs waits in the same queue, but while no node has the
+GPUs it asks for free, the creates behind it are admitted past it. A sandbox holds its slot from admission until it is deleted or
 stopped; starting a stopped sandbox takes a slot again without waiting.
 
 The running count is kept here and corrected from the nodes' health: after a probe round that began after the last
@@ -209,7 +210,8 @@ class Admission:
                     continue
                 cap = self.capacity()
                 while self.running < cap:
-                    e = next((x for x in self.queue if x.state == "queued"), None)
+                    # FIFO, except that a GPU create no node can take now is passed over (gateway.gpu_fits_now)
+                    e = next((x for x in self.queue if x.state == "queued" and self.gw.gpu_fits_now(x.spec)), None)
                     if e is None:
                         break
                     self.queue.remove(e)

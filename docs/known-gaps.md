@@ -8,9 +8,12 @@ No inbound ports: nothing outside a sandbox can connect to a service inside it, 
 
 No Docker-in-Docker, so no docker compose tasks.
 
-## No GPU sandboxes
+## GPU sandboxes: NVIDIA, one node, no stop
 
-No GPU sandboxes; a create asking for a GPU fails.
+GPU sandboxes ([design.md](design.md#gpus)) use NVIDIA GPUs through gVisor's nvproxy: no other vendor, a host driver
+that the installed runsc's nvproxy supports, and all of a sandbox's GPUs on one node. A GPU sandbox cannot be stopped
+and started. Outside a Slurm job that constrains devices, the daemon's default `--gpus auto` hands out every GPU its
+user can open; name them with `--gpus`.
 
 ## CPU is limited by core pinning
 
@@ -51,6 +54,7 @@ One gateway, over plain HTTP: keep it, and the nodes' daemon ports, on a network
 ## Daytona SDK
 
 Daytona SDK: the autostop, TTL and lifecycle-policy setters are accepted but not applied; behind a proxy or
-tunnel the gateway needs `--public-url` for the SDK's toolbox URLs; calls not listed in
-[daytona-compat.md](daytona-compat.md) are unsupported. Images with local files are refused through the SDK, and
-streamed logs arrive when the command ends.
+tunnel the gateway needs `--public-url` for the SDK's toolbox URLs and its S3 endpoint; calls not listed in
+[daytona-compat.md](daytona-compat.md) are unsupported. An Image with local files needs, over plain http,
+`client/daytona_s3_http.py` imported in the client (the SDK's uploader refuses http otherwise), and streamed logs arrive
+when the command ends. Through the 2.x protocol, images with local files are still refused.

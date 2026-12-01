@@ -13,7 +13,9 @@ new creates. Every 3 s the gateway reads /v1/health on each address; a node is l
   POST /v1/sandboxes          placed on the live node with the lowest load = max(share of its memory charged,
                               share of 4 x its cores requested), preferring one that already has the image built while
                               its load is under 0.8; a node's 503 (no capacity) moves the create to the next node;
-                              all full -> 503.
+                              all full -> 503. A create with gpu=N goes only to a node with N free GPUs of a type in
+                              its gpu_type (none now -> 503, so admission keeps it queued; none in the pool that ever
+                              could -> 422); a create without GPUs prefers nodes that have none.
                               A `request_id` is sticky to the node it was first sent to, so a retried create returns
                               the same sandbox.
   /v1/sandboxes/<id>/...      forwarded to the node named by the id's prefix (j<job>); unknown node -> 410.
@@ -25,6 +27,8 @@ further creates wait in a FIFO queue. A /v1 create blocks while queued (body `qu
 then 503); the Daytona layers answer at once with a queued/creating sandbox that the SDK polls.
   POST /v1/prebuild           {path}: every live node makes the images of that task list present (ImageCache.prebuild);
                               a node is not given creates while it is warming or draining.
+  /api/object-storage/s3/...  where the Daytona SDK 0.x uploads build contexts (an Image with local files); kept
+                              under --context-dir (daytona_compat.s3_handle)
   /api/..., /api/v2/...       the Daytona-SDK compatibility layers for SDK 0.x (daytona_compat.py: DAYTONA_API_URL=
                               http://<gateway>/api) and 2.x (daytona_v2.py: DAYTONA_V2_API_URL=http://<gateway>/api/v2);
                               docs/daytona-compat.md. --no-daytona-api turns them off.
@@ -71,6 +75,15 @@ def image_key(spec, arch="amd64", env_outside=False, extra=None):
     if spec.get("build_context"):
         key.update((extra or {}).get("with_context") or {})
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def gpu_types(types):
+    """A create's gpu_type (a name, a list of names, or None) -> upper-case names; [] means any type."""
+    if not types:
+        return []
+    if isinstance(types, str):
+        types = [types]
+    return [str(t).strip().upper() for t in types if str(t).strip()]
 
 
 def parse_backends(spec):
@@ -296,10 +309,41 @@ class Gateway:
         LOG("create", t_in=round(t_in, 3), secs=round(time.time() - t_in, 3), status=out[0], bytes=len(body_bytes or b""))
         return out
 
+    @staticmethod
+    def gpu_fit(h, n, want):
+        """For a node's health h: 2 = it has n free GPUs of a wanted type now, 1 = it could later, 0 = never."""
+        if int(h.get("gpus") or 0) < n or (want and str(h.get("gpu_type") or "").upper() not in want):
+            return 0
+        return 2 if int(h.get("gpus_free") or 0) >= n else 1
+
+    def gpu_fits_now(self, spec):
+        """Whether a create of this spec can be sent to the nodes now: always without GPUs; with GPUs, when some live
+        node has them free, or when no live node ever could (the create then gets its 422 at once). Admission passes
+        over a GPU create that has to wait, so it does not hold up the creates queued behind it."""
+        n = int(spec.get("gpu") or 0)
+        if n <= 0:
+            return True
+        want = gpu_types(spec.get("gpu_type"))
+        fit = [self.gpu_fit(v["health"], n, want) for v in self.live().values() if not v.get("drain")]
+        return 2 in fit or 1 not in fit
+
     def _create(self, body_bytes):
         body = json.loads(body_bytes or b"{}")
         rid = body.get("request_id")
         live = self.live()
+        ngpu = int(body.get("gpu") or 0)
+        if ngpu > 0:
+            want = gpu_types(body.get("gpu_type"))
+            fit = {k: self.gpu_fit(v["health"], ngpu, want) for k, v in live.items()}
+            if not any(fit.values()):
+                have = sorted({"%sx%s" % (v["health"].get("gpus") or 0, v["health"].get("gpu_type") or "-")
+                               for v in live.values()})
+                return 422, "application/json", json.dumps({"error": "no node in the pool has %d %s GPUs (nodes: %s)" % (
+                    ngpu, "/".join(want) or "", ", ".join(have) or "none")}).encode()
+            live = {k: v for k, v in live.items() if fit[k] == 2}
+            if not live:
+                return 503, "application/json", json.dumps({"error": "no node has %d free GPUs of a type asked now" % ngpu,
+                                                             "retryable": True}).encode()
         if rid and rid in self.sticky and self.sticky[rid] in live:
             order = [self.sticky[rid]]
         else:
@@ -320,7 +364,9 @@ class Gateway:
                 load = max(mem_load, cpu_load)
                 full = h["n_sandboxes"] + h.get("starting", 0) >= h.get("max_sandboxes", 10 ** 9) \
                     or h["free_bytes"] < 0 or bool(h.get("warming")) or bool(h.get("draining"))
-                return (not full, cached and load < 0.8, -load)
+                # a create without GPUs leaves the GPU nodes' cores to the GPU sandboxes when it can
+                spare = ngpu > 0 or not int(h.get("gpus") or 0)
+                return (not full, spare, cached and load < 0.8, -load)
             # a drained node is never tried: its daemon would accept the create
             order = [k for k, _ in sorted(live.items(), key=score, reverse=True) if not live[k].get("drain")]
         if not order:
@@ -343,6 +389,7 @@ class Gateway:
                         h["free_bytes"] -= sign * (512 << 20)
                         h["n_sandboxes"] += sign
                         h["cpu_requested"] = h.get("cpu_requested", 0) + sign * cpu
+                        h["gpus_free"] = int(h.get("gpus_free") or 0) - sign * ngpu
             charge(1)
             st, ct, data = self.forward(k, "POST", "/v1/sandboxes", body_bytes, 3600, "application/json")
             if st == 200:
@@ -383,25 +430,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
         pass
 
-    def _send(self, code, data, ctype="application/json"):
+    def _send(self, code, data, ctype="application/json", headers=None):
         if not isinstance(data, bytes):
             data = json.dumps(data).encode()
+        headers = dict(headers or {})
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", headers.pop("Content-Length", str(len(data))))  # a HEAD names the object's
+        for k, v in headers.items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _dispatch(self, method):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n) if n else None
+            u = urllib.parse.urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            if parts[:3] == ["api", "object-storage", "s3"] and not GW.a.no_daytona_api:
+                # the S3 endpoint the SDK uploads build contexts to: it signs with AWS SigV4 and sends the session
+                # token push-access gave it, not the bearer token (daytona_compat.s3_handle)
+                if not daytona_compat.s3_authorized(GW, self.headers):
+                    GW.counters["unauthorized"] += 1
+                    return self._send(403, b"<Error><Code>AccessDenied</Code></Error>", "application/xml")
+                st, ct, data, hdrs = daytona_compat.s3_handle(GW, method, self.path, self.headers, body)
+                return self._send(st, data, ct, hdrs.get("headers"))
             h = self.headers.get("Authorization", "")
             if not (h.startswith("Bearer ") and hmac.compare_digest(h[7:].strip().encode(), GW.token.encode())):
                 GW.counters["unauthorized"] += 1
                 return self._send(401, {"error": "unauthorized"})
-            u = urllib.parse.urlparse(self.path)
-            parts = [p for p in u.path.split("/") if p]
             if parts[:1] == ["api"] and not GW.a.no_daytona_api:  # Daytona-SDK compatibility layers
                 layer = daytona_v2 if parts[1:2] == ["v2"] else daytona_compat
                 st, ct, data, hdrs = layer.handle(GW, method, self.path, self.headers, body, GW.a.public_url)
@@ -415,7 +474,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 live = GW.live()
                 tot = collections.Counter()
                 for v in live.values():
-                    for f in ("n_sandboxes", "charged_bytes", "free_bytes", "mem_alloc_bytes", "n_cpus"):
+                    for f in ("n_sandboxes", "charged_bytes", "free_bytes", "mem_alloc_bytes", "n_cpus", "gpus",
+                              "gpus_free"):
                         tot[f] += v["health"].get(f) or 0
                 return self._send(200, {"nodes": {k: dict(v["health"], addr="%s:%d" % v["addr"],
                                                           age=round(time.time() - v["at"], 1), drain=v.get("drain", False))
@@ -449,6 +509,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             LOG("http_error", path=self.path, error=traceback.format_exc()[-800:])
             return self._send(500, {"error": repr(e)})
+
+    def do_HEAD(self):  # the S3 endpoint's object lookups
+        self._dispatch("HEAD")
 
     def do_GET(self):
         self._dispatch("GET")
@@ -487,6 +550,8 @@ def main():
                     help="base URL clients use to reach this gateway, for the Daytona layer's toolbox URLs "
                          "(default: http://<Host header of the request>)")
     ap.add_argument("--no-daytona-api", action="store_true", help="turn off the Daytona-SDK layer under /api")
+    ap.add_argument("--context-dir", default=os.environ.get("SBX_GW_CONTEXT_DIR", "~/.cache/open-daytona/contexts"),
+                    help="where build contexts the Daytona SDK uploads (Images with local files) are kept")
     ap.add_argument("--cores-per-sandbox", type=float,
                     default=float(os.environ.get("SBX_GW_CORES_PER_SANDBOX", "0.8")),
                     help="CPU admission: run at most floor(live cores / this) sandboxes and queue other creates; 0 = off")

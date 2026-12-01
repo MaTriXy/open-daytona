@@ -5,6 +5,8 @@ per-sandbox directory (the Daytona layer's /tmp/.open-daytona state path is redi
 commands the test itself sends.
 
 usage: python3 fake_sbxd.py --port P --token-file F --dir D [--cached-images 'python:3.12-slim,...'] [--key jfake]
+       [--gpus N --gpu-type H100]   (a GPU node: health reports its GPUs; a create with gpu=k takes k of them, 503 if
+       fewer are free or gpu_type does not name its type)
        GET /fake/creates returns every create body received; POST /fake/cache {"image"|"dockerfile"} marks one cached.
        A Dockerfile containing FAKE-LEAKY-BUILD fails to build with an error naming a made-up site's domain and path.
 Python 3.9+, standard library only.
@@ -25,7 +27,7 @@ IMAGES = set()
 
 def describe(s):
     return {k: s[k] for k in ("id", "image_key", "image", "labels", "cpu", "memory_gb", "disk_gb", "created",
-                              "last_active", "workdir", "network_block_all", "idle_ttl_sec", "ttl_sec")} | {
+                              "last_active", "workdir", "network_block_all", "idle_ttl_sec", "ttl_sec", "gpu")} | {
         "lost": None, "stopped": False, "running_execs": 0, "oom_kills": 0}
 
 
@@ -75,7 +77,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if parts == ["v1", "health"]:
             with LOCK:
                 n_sb = len(SBX)
+                gfree = A.gpus - sum(s["gpu"] for s in SBX.values())
             return self.send(200, {"key": A.key, "node": A.key, "n_cpus": 16, "arch": "amd64",
+                                   "gpus": A.gpus, "gpus_free": gfree, "gpu_type": A.gpu_type if A.gpus else "",
                                    "free_bytes": 64 << 30, "mem_alloc_bytes": 64 << 30, "n_sandboxes": n_sb,
                                    "starting": 0, "n_stopped": 0, "images": sorted(IMAGES), "max_sandboxes": 1000})
         if parts == ["v1", "sandboxes"]:
@@ -95,6 +99,12 @@ class H(http.server.BaseHTTPRequestHandler):
             if "FAKE-LEAKY-BUILD" in (spec.get("dockerfile") or ""):
                 return self.send(422, {"error": "image build failed: RUN failed (rc=1): FAKE-LEAKY-BUILD :: search "
                                                 "corp.example.internal\nopen('/home/poolsite/job-1/code/sbxd.py')"})
+            ngpu = int(spec.get("gpu") or 0)
+            want = [t.upper() for t in spec.get("gpu_type") or []]
+            with LOCK:
+                gfree = A.gpus - sum(s["gpu"] for s in SBX.values())
+            if ngpu and (gfree < ngpu or (want and A.gpu_type.upper() not in want)):
+                return self.send(503, {"error": "no capacity: %d GPUs asked, %d free" % (ngpu, gfree)})
             sid = A.key + "-" + uuid.uuid4().hex[:16]
             d = os.path.join(A.dir, sid)
             os.makedirs(d)
@@ -104,7 +114,7 @@ class H(http.server.BaseHTTPRequestHandler):
                  "cpu": spec.get("cpu"), "memory_gb": spec.get("memory"), "disk_gb": spec.get("disk_gb"),
                  "created": time.time(), "last_active": time.time(), "workdir": "/", "dir": d,
                  "network_block_all": bool(spec.get("network_block_all")), "idle_ttl_sec": spec.get("idle_ttl_sec"),
-                 "ttl_sec": spec.get("ttl_sec")}
+                 "ttl_sec": spec.get("ttl_sec"), "gpu": ngpu}
             with LOCK:
                 SBX[sid] = s
             return self.send(200, dict(describe(s), build_secs=0, start_secs=0, cached=True))
@@ -173,6 +183,8 @@ if __name__ == "__main__":
     ap.add_argument("--dir", required=True)
     ap.add_argument("--cached-images", default="")
     ap.add_argument("--key", default="jfake", help="node key (sandbox id prefix); give each fake its own")
+    ap.add_argument("--gpus", type=int, default=0)
+    ap.add_argument("--gpu-type", default="")
     A = ap.parse_args()
     A.token = open(A.token_file).read().strip()
     for ref in filter(None, A.cached_images.split(",")):

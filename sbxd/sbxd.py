@@ -7,7 +7,8 @@ usage: python3 -I sbxd.py --port P --job-dir DIR --images-dir DIR --runsc PATH -
 API (every request carries `Authorization: Bearer <token>`; JSON unless noted):
   GET    /v1/health                         node, job, capacity (memory as the host is charged for it), counts
   POST   /v1/sandboxes                      {image|dockerfile(+build_context), cpu, memory, disk_gb, labels,
-                                             network_block_all, idle_ttl_sec, ttl_sec, request_id, workdir}
+                                             network_block_all, idle_ttl_sec, ttl_sec, request_id, workdir,
+                                             gpu, gpu_type, shm_mb}
                                             -> {id, workdir, image_key, build_secs, start_secs, cached}
   GET    /v1/sandboxes[?label=k=v]          list
   DELETE /v1/sandboxes?label=k=v            delete every sandbox carrying that label
@@ -42,6 +43,10 @@ sandbox survives). Admission control refuses a create when the
 memory the job is charged for (max of: the sum over sandboxes of the sentry memory file's committed bytes plus the
 runsc processes' anonymous RSS, and the job cgroup's non-file memory) plus a reserve would exceed the job's
 allocation.
+GPUs (gpu.py): a create with gpu=N gets N of this daemon's GPUs to itself (the device nodes it can open: in a Slurm
+job, its allocation) and runs under `runsc --nvproxy`, with the host driver's libraries bound in; gpu_type, a type
+name or list of them, must include this node's type (--gpu-type, else from nvidia-smi). A GPU sandbox cannot be
+stopped (gVisor's checkpoint does not cover nvproxy). /dev/shm is 64 MiB as Docker gives it, or shm_mb.
 An exec is `runsc exec` of `timeout -s TERM -k 10s <t>s [env K=V..] [runuser -u <user> --] bash -c <reader>` with the
 command text on stdin (never in an argv, so a `pkill -f` in it cannot match its own shell); rc 124 = timed out.
 Python 3.9+, standard library only (3.11+ recommended, see SBX_PYTHON in main).
@@ -51,6 +56,7 @@ import argparse, base64, select, collections, hmac, http.server, json, os, re, s
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import builder  # noqa: E402
+import gpu  # noqa: E402
 
 GB = 1 << 30
 OUTPUT_HEAD = 4 << 20
@@ -931,7 +937,8 @@ class Sandbox:
         # every sandbox's runsc run writes Go panics and runtime messages to its own file (kept by copy_traces.sh), so a
         # sandbox that dies says why without full debug logs
         panic = ["--panic-log=" + os.path.join(self.d, "runsc-panic.log")] if a and a[0] == "run" else []
-        return [SRV.runsc] + rootless + debug + panic + ["--ignore-cgroups"] + net + [
+        nv = ["--nvproxy"] + SRV.nvproxy_flags if m.get("gpus") else []
+        return [SRV.runsc] + rootless + debug + panic + nv + ["--ignore-cgroups"] + net + [
                 "--overlay2=root:dir=%s,size=%dg" % (os.path.join(self.d, "upper"), int(m["disk_gb"])),
                 "--root=" + self.state_dir] + list(a)
 
@@ -1027,6 +1034,7 @@ class Sandbox:
         m = self.meta
         return {"id": self.id, "image_key": m["image_key"], "image": m.get("image"), "labels": m.get("labels") or {},
                 "cpu": m["cpu"], "memory_gb": m["memory"], "disk_gb": m["disk_gb"], "cpus": m.get("cpus"),
+                "gpu": len(m.get("gpus") or []), "gpu_type": m.get("gpu_type") if m.get("gpus") else None,
                 "created": m["created"], "last_active": self.last_active, "workdir": m["workdir"],
                 "lost": self.lost, "stopped": bool(m.get("stopped")), "running_execs": self.running_execs,
                 "oom_kills": self.oom_kills,
@@ -1076,10 +1084,16 @@ class Sandbox:
                 self.write_hosts("127.0.1.1")
                 hosts = os.path.join(self.d, "hosts")
         c["mounts"] = [x for x in c["mounts"] if x["destination"] not in ("/etc/resolv.conf", "/etc/hosts")]
-        # /dev/shm as Docker gives it: a 64 MiB tmpfs of its own (writes past it fail). runsc's default spec has none,
-        # so /dev/shm would be part of /dev's unbounded tmpfs.
+        # /dev/shm as Docker gives it: a 64 MiB tmpfs of its own (writes past it fail), or shm_mb (Docker's
+        # --shm-size; PyTorch data loaders need more). runsc's default spec has none, so /dev/shm would be part of
+        # /dev's unbounded tmpfs.
         c["mounts"].append({"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
-                            "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]})
+                            "options": ["nosuid", "noexec", "nodev", "mode=1777",
+                                        "size=%dk" % (int(m.get("shm_mb") or 64) * 1024)]})
+        if m.get("gpus"):
+            root = c["root"]["path"]
+            gpu.add_to_spec(c, m["gpus"], SRV.gpu_ctl, SRV.gpu_libs, SRV.gpu_tools,
+                            gpu.lib_dir(lambda p: os.path.isdir(builder.inroot(root, p))))
         for dst, src in (("/etc/resolv.conf", SRV.resolv_conf), ("/etc/hosts", hosts)):
             c["mounts"].append({"destination": dst, "type": "bind", "source": src, "options": ["rbind", "ro"]})
         for dst, src, ro in m.get("extra_mounts") or ():
@@ -1116,6 +1130,12 @@ class Sandbox:
         t_p = now()
         self.narrow_cpus()
         self.phases["narrow"] = round(now() - t_p, 3)
+        if m.get("gpus"):  # the image's linker cache learns the bound driver libraries, as the NVIDIA runtime's hook does
+            t_l = now()
+            r = self.bexec(["/bin/sh", "-c", "ldconfig 2>/dev/null || /sbin/ldconfig 2>/dev/null; true"], timeout=120)
+            self.phases["ldconfig"] = round(now() - t_l, 3)
+            if r.get("rc") != 0:
+                LOG("gpu_ldconfig_failed", id=self.id, out=r.get("out", "")[-300:])
         t_p = now()
         if m.get("image_key"):
             self.apply_owners(SRV.images.owners(m["image_key"]))
@@ -1954,6 +1974,11 @@ class Server:
         self.all_cpus = allcpus
         self.visible_cpus = min(a.visible_cpus, len(allcpus))
         self.pins = collections.Counter({c: 0 for c in allcpus})
+        self.gpu_devices, self.gpu_ctl = gpu.discover(a.gpus)
+        self.gpu_free = list(self.gpu_devices)
+        self.gpu_type = (a.gpu_type or gpu.query_type()) if self.gpu_devices else ""
+        self.gpu_libs, self.gpu_tools = gpu.driver_files() if self.gpu_devices else ({}, {})
+        self.nvproxy_flags = a.nvproxy_flags.split()
         self.lock = threading.Lock()
         self.sandboxes = {}
         self.starting = 0
@@ -1991,6 +2016,7 @@ class Server:
                 "n_sandboxes": len(self.sandboxes), "starting": self.starting, "n_cpus": len(self.cpus),
                 "n_stopped": sum(1 for sb in list(self.sandboxes.values()) if sb.meta.get("stopped")),
                 "cpu_requested": sum(self.pins.values()),
+                "gpus": len(self.gpu_devices), "gpus_free": len(self.gpu_free), "gpu_type": self.gpu_type,
                 "max_sandboxes": self.a.max_sandboxes, "loadavg": open("/proc/loadavg").read().split()[:3],
                 "warming": {k: v for k, v in self.warming.items() if k != "t0"} if self.warming else None,
                 "prebuilt": self.prebuilt, "draining": self.draining}
@@ -2009,6 +2035,27 @@ class Server:
             for c in cpus or []:
                 if self.pins[c] > 0:
                     self.pins[c] -= 1
+
+    def pick_gpus(self, n, types):
+        """n of this node's free GPUs, held by the caller until free_gpus. 503 when they are not here now."""
+        if n <= 0:
+            return []
+        want = gpu.normalize_types(types)
+        with self.lock:
+            if not gpu.type_ok(self.gpu_type, want):
+                raise ApiError(503, "no %s GPU here: this node has %s" % ("/".join(want), self.gpu_type or "no GPUs"))
+            if len(self.gpu_free) < n:
+                raise ApiError(503, "no capacity: %d GPUs asked, %d of %d free" % (
+                    n, len(self.gpu_free), len(self.gpu_devices)))
+            pick, self.gpu_free = self.gpu_free[:n], self.gpu_free[n:]
+        return pick
+
+    def free_gpus(self, gpus):
+        with self.lock:
+            for g in gpus or []:
+                if g in self.gpu_devices and g not in self.gpu_free:
+                    self.gpu_free.append(g)
+            self.gpu_free.sort(key=lambda p: int(p.rsplit("nvidia", 1)[1]))
 
     # create ---------------------------------------------------------
     def create(self, body):
@@ -2066,8 +2113,10 @@ class Server:
             self.starting += 1
         t0 = now()
         cpus = None
+        gpus = []
         sb = None
         try:
+            gpus = self.pick_gpus(int(body.get("gpu") or 0), body.get("gpu_type"))
             key, img, built = self.images.get(body)
             build_secs = round(now() - t0, 2)
             sid = "%s-%s" % (self.key, uuid.uuid4().hex[:16])
@@ -2085,6 +2134,8 @@ class Server:
                     "workdir": body.get("workdir") or start_dir(img, body.get("dockerfile"), self.images.rootfs(key)),
                     "labels": body.get("labels") or {},
                     "cpu": cpu, "memory": mem, "disk_gb": disk, "cpus": cpus,
+                    "gpus": gpus, "gpu_type": self.gpu_type if gpus else None,
+                    "shm_mb": int(body.get("shm_mb") or 0) or None,
                     "network_block_all": bool(body.get("network_block_all")), "net_mode": self.a.net_mode,
                     "idle_ttl_sec": float(body.get("idle_ttl_sec") or self.a.idle_ttl),
                     "ttl_sec": float(body.get("ttl_sec") or 0), "created": now()}
@@ -2114,6 +2165,7 @@ class Server:
                     rmtree(sb.d)
                 self.images.mark(sb.meta["image_key"], sb.id, False)
             self.unpin(cpus)
+            self.free_gpus(gpus)
             raise
         except Exception as e:
             self.counters["create_failed"] += 1
@@ -2125,6 +2177,7 @@ class Server:
                     pass
                 self.images.mark(sb.meta["image_key"], sb.id, False)
             self.unpin(cpus)
+            self.free_gpus(gpus)
             raise ApiError(500, "create failed: %r" % e)
         finally:
             with self.lock:
@@ -2137,6 +2190,7 @@ class Server:
             return False
         sb.destroy()
         self.unpin(sb.meta.get("cpus"))
+        self.free_gpus(sb.meta.get("gpus"))
         self.images.mark(sb.meta["image_key"], sid, False)
         rec = dict(sb.describe(), deleted=now(), reason=reason, life_secs=round(now() - sb.meta["created"], 1))
         with open(self.stats_path, "a") as f:
@@ -2151,6 +2205,8 @@ class Server:
         """Checkpoint a sandbox and end its processes, keeping its files (Sandbox.checkpoint_stop); its cores are
         released. A no-op for a sandbox already stopped."""
         sb = self.get(sid)
+        if sb.meta.get("gpus"):
+            raise ApiError(409, "a GPU sandbox cannot be stopped: gVisor's checkpoint does not cover nvproxy")
         with sb.lock:
             if not sb.meta.get("stopped"):
                 sb.checkpoint_stop()
@@ -2207,6 +2263,7 @@ class Server:
                         self.sandboxes[sb.id] = sb
                         for c in meta.get("cpus") or []:
                             self.pins[c] += 1
+                        self.gpu_free = [g for g in self.gpu_free if g not in (meta.get("gpus") or [])]
                     if not os.path.exists(os.path.join(d, "enforce.json")):
                         sb.write_enforce_spec()
                     LOG("adopt", id=sb.id)
@@ -2625,6 +2682,13 @@ def main():
     ap.add_argument("--dockerhub-auth-file", default=os.environ.get("SBX_DOCKERHUB_AUTH_FILE", ""),
                     help="file holding user:token for Docker Hub, so pulls count against that account's quota "
                          "instead of the node's shared anonymous one")
+    ap.add_argument("--gpus", default=os.environ.get("SBX_GPUS", "auto"),
+                    help="GPUs this daemon hands out: auto (every /dev/nvidia<N> it can open: in a Slurm job, its "
+                         "allocation), none, or a comma list of N")
+    ap.add_argument("--gpu-type", default=os.environ.get("SBX_GPU_TYPE", ""),
+                    help="the GPU type name creates ask for (gpu_type), e.g. H100 (default: from nvidia-smi)")
+    ap.add_argument("--nvproxy-flags", default=os.environ.get("SBX_NVPROXY_FLAGS", ""),
+                    help="further runsc flags for GPU sandboxes, e.g. --nvproxy-driver-version=<v>")
     a = ap.parse_args()
     # Prefer Python 3.11+, whose subprocess starts children with vfork: Python 3.9 forks, holding the GIL while it
     # copies the page tables of a process with ~1000 threads, and at 300 sandboxes per daemon that fork was 73% of the
@@ -2655,7 +2719,8 @@ def main():
         builder.DOCKERHUB_AUTH = open(os.path.expanduser(a.dockerhub_auth_file)).read().strip()
     SRV = Server(a)
     LOG("start", node=SRV.node, job=SRV.job, port=a.port, mem_gb=a.mem_gb, reserve_gb=a.reserve_gb,
-        cpus=len(SRV.cpus), cgroup=SRV.cg)
+        cpus=len(SRV.cpus), cgroup=SRV.cg, gpus=len(SRV.gpu_devices), gpu_type=SRV.gpu_type,
+        gpu_libs=len(SRV.gpu_libs))
     SRV.adopt()
     SRV.images.release_own_claims()
     SRV.images.publish_inuse()
