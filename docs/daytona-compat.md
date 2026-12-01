@@ -41,6 +41,7 @@ found by its labels after a client-side create timeout, as Harbor's cleanup does
 | `d.get`, `d.list(ListSandboxesQuery(labels=...))`, `sandbox.delete()` | state `started`, `stopped`, or `error` if the sandbox was lost; list filters on all given labels and returns one page | yes |
 | `sandbox.stop()`, `sandbox.start()` | stop keeps the sandbox's files and ends the processes its commands started; start boots it again | yes |
 | `sandbox.set_autostop_interval()`, `set_ttl()` | accepted but not applied: the idle TTL is fixed at create | yes |
+| `sandbox.refresh_activity()` | resets the sandbox's idle timer, as any call on the sandbox does | yes |
 | `sandbox.process.exec(cmd, cwd, env, timeout)` | exit code and merged output; a timeout gives exit code 124 | yes |
 | `create_session`, `execute_session_command` (`run_async` true and false), `get_session_command`, `get_session_command_logs`, `delete_session` | stdout and stderr apart; the working directory, exported variables and functions carry over between a session's commands | yes |
 | `get_session_command_logs_async`, over a WebSocket | stdout and stderr chunks, delivered when the command ends | yes |
@@ -67,7 +68,8 @@ uses the API key, and the tests pass that way.
 
 Harbor's Daytona environment, read from its source, makes these calls for a single-container task: create from an
 image or a Dockerfile, a session per command with async polling and separate stdout and stderr, file upload and
-download, file info and listing, list by labels, stop and delete. All are among the tested 0.x calls. Harbor itself
+download, file info and listing, list by labels, stop and delete, and every minute a keepalive that calls
+`refresh_activity()` and re-arms the TTL with `set_ttl()`. All are among the tested 0.x calls. Harbor itself
 was not run against this layer, and its SSH-access and network-settings calls are not supported.
 
 ## How the harder parts work

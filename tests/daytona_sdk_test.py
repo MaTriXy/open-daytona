@@ -105,6 +105,9 @@ async def suite_v0(via_root=False):
         await sb.set_autostop_interval(60)
         await sb.set_ttl(120)
         check("lifecycle_setters_accepted", True)
+        if hasattr(sb, "refresh_activity"):  # Harbor's keepalive calls it every minute
+            await sb.refresh_activity()
+            check("refresh_activity", True)
 
         await sb.process.exec("echo kept > /root/keep.txt", timeout=30)
         await sb.stop()

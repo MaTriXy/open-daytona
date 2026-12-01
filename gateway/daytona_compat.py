@@ -301,6 +301,11 @@ def main_api(gw, method, parts, query, body, toolbox_url):
             return _ok(_dto(lifecycle(gw, sid, sub[0]), toolbox_url, "stopped" if sub == ["stop"] else "started"))
         if sub == ["toolbox-proxy-url"] and method == "GET":
             return _ok({"url": toolbox_url})
+        if sub == ["last-activity"] and method == "POST":
+            # sandbox.refresh_activity(), Harbor's keepalive: the GET behind _describe above already reset the node's
+            # idle timer (sbxd marks a sandbox active on every lookup), so there is nothing more to do. Daytona answers
+            # 201 with no body.
+            return 201, "application/json", b"", {}
         if len(sub) == 2 and sub[0] in ("autostop", "autoarchive", "autodelete", "autopause", "ttl") and method == "POST":
             # accepted, not applied: the pool's idle TTL is fixed at create (docs/daytona-compat.md)
             return _ok(_dto(desc, toolbox_url))
