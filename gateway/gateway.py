@@ -143,13 +143,19 @@ class Threads:
     and logs it at most once a minute per (thread, step), with the count of the ones not logged; done() marks an
     iteration finished, and clean when nothing in it failed. /v1/health reports each one (report()), so a dead or stuck
     thread is visible: its `alive`, the age of its last finished and last clean iteration, its errors, and `stale` when
-    its last iteration is older than max(5 periods, 120 s). Same as sbxd/sbxd.py Threads."""
+    its last iteration is older than max(5 periods, 120 s). Same as sbxd/sbxd.py Threads. trial.py runs its
+    own (program "front"), logging to its own log: `log` is a callable looked up at each line, since the log is
+    opened after the module loads."""
     LOG_EVERY = 60
 
-    def __init__(self):
+    def __init__(self, program="gateway", log=None):
+        self.program, self.log = program, log
         self.lock = threading.Lock()
         self.st = {}
         self.logged = {}  # (thread, step) -> [time last logged, errors since not logged]
+
+    def _log(self, msg, **kv):
+        return (self.log or LOG)(msg, **kv)
 
     def start(self, name, fn, period=None):
         self.st[name] = {"period": period, "started": time.time(), "last_loop": None, "last_ok": None, "errors": 0,
@@ -171,10 +177,10 @@ class Threads:
             s["restarts"] += 1
             s["last_error"], s["last_error_t"] = "thread died: " + why[-300:], time.time()
             wait = min(60, 2 ** min(s["restarts"], 6))
-            LOG("thread_died", thread=name, restarts=s["restarts"], restart_in_secs=wait, error=why)
+            self._log("thread_died", thread=name, restarts=s["restarts"], restart_in_secs=wait, error=why)
             try:
-                sys.stderr.write("gateway: background thread %s died (restart %d in %d s): %s\n"
-                                 % (name, s["restarts"], wait, why))
+                sys.stderr.write("%s: background thread %s died (restart %d in %d s): %s\n"
+                                 % (self.program, name, s["restarts"], wait, why))
                 sys.stderr.flush()
             except Exception:
                 pass
@@ -195,7 +201,7 @@ class Threads:
                 rec[1] += 1
                 return
             suppressed, rec[0], rec[1] = rec[1], t, 0
-        if LOG(name + "_error", step=step, suppressed=suppressed, error=err, **kv) is False:
+        if self._log(name + "_error", step=step, suppressed=suppressed, error=err, **kv) is False:
             with self.lock:
                 rec[0], rec[1] = 0.0, rec[1] + suppressed + 1
 

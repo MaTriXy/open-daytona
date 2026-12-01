@@ -182,7 +182,10 @@ the gateway host, and the client id in the config.
 
 Copy `gateway/trial.example.json` to `~/.config/open-daytona-trial/trial.json`, fill in the client id and the
 `redact` patterns of your site, and start `gateway/open-daytona-trial.service.example` as a user service. Check it
-locally: `curl -s http://127.0.0.1:8800/healthz` answers `{"ok": true}`.
+locally: `curl -s http://127.0.0.1:8800/healthz` answers `{"ok": true, "threads": {"watcher": {...}}}`. `threads`
+reports the front's background thread (the kill switch's purge and the charging of commands nobody polled): `alive`,
+`errors`, `restarts`, `stale`, and the ages of its last iteration, last clean one and last error. A dead thread is
+restarted; its error text is only in `front.log`, since this page is public.
 
 ### 5b. Autoscaler
 
@@ -264,7 +267,9 @@ undrain and cancel with its reason.
 
 - `<data_dir>/trial.db`, table `audit`: one row per API call (user, time, method, path, sandbox id, image, status,
   bytes in and out, seconds, command size). Command text is stored only with `log_commands` on.
-- `<data_dir>/front.log`: sign-ins, creates, kill-switch purges, errors.
+- `<data_dir>/front.log`: sign-ins, creates, kill-switch purges, errors (`watcher_error`, at most once a minute per
+  step; `thread_died`). A line the disk refuses is dropped, never raised; the first line that lands afterwards is
+  `log_dropped lines=N`.
 - On each node, `egress.jsonl` in the pilot's job directory; `copy_traces.sh` packs it with the pilot's other traces.
 
 ## Known limits of the trial

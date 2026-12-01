@@ -31,13 +31,17 @@ What it enforces on every request, whatever the client sends:
   this server `open-daytona`, never the Python version.
 - Kill switch: while `kill_file` exists (or after SIGUSR1, which creates it) every API call answers 503 and every
   trial sandbox, queued creates included, is deleted, again every 10 s while the file stays.
+- The log never raises (gateway.Log): a full or over-quota disk drops lines and counts them. The background thread
+  (watcher: the kill switch's purge, and charging commands nobody polled to completion) runs under a supervisor that
+  restarts it (gateway.Threads); GET /healthz reports it.
 Python 3.9+, standard library only.
 """
 import argparse, base64, collections, hashlib, hmac, html, http.client, http.cookies, http.server, json, math, os, \
     re, secrets, signal, socket, socketserver, sqlite3, sys, threading, time, traceback, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gateway import image_key  # noqa: E402  (the inner gateway's image key, to tell cached images from new ones)
+# the inner gateway's image key (to tell cached images from new ones), and its never-raising log and thread supervisor
+from gateway import Log, Threads, image_key  # noqa: E402
 
 OWNER = "open-daytona.trial-owner"   # label: the GitHub user id that created the sandbox
 TRIAL = "open-daytona.trial"         # label: on every trial sandbox ("1"), what the kill switch deletes by
@@ -263,30 +267,35 @@ class Front:
         return os.path.exists(self.kill_file)
 
     def purge(self):
-        """Delete every trial sandbox and queued create on the inner pool. -> how many."""
+        """Delete every trial sandbox and queued create on the inner pool, and log how many. Raises on a failure (the
+        pool not answering, the database not writable); the watcher counts it and purges again next pass."""
         n = 0
-        try:
-            for d in self.trial_sandboxes():
-                st, _, _ = self.call_inner("DELETE", "/api/sandbox/" + urllib.parse.quote(d["id"], safe=""),
-                                           timeout=120)
-                n += st == 200
-            self.call_inner("DELETE", "/v1/sandboxes?" + urllib.parse.urlencode({"label": TRIAL + "=1"}), timeout=120)
-            self.db.q("UPDATE sandboxes SET deleted = ? WHERE deleted IS NULL", (now(),))
-        except (Reject, OSError, ValueError) as e:
-            log("purge_error", error=repr(e))
-        return n
+        for d in self.trial_sandboxes():
+            st, _, _ = self.call_inner("DELETE", "/api/sandbox/" + urllib.parse.quote(d["id"], safe=""),
+                                       timeout=120)
+            n += st == 200
+        self.call_inner("DELETE", "/v1/sandboxes?" + urllib.parse.urlencode({"label": TRIAL + "=1"}), timeout=120)
+        self.db.q("UPDATE sandboxes SET deleted = ? WHERE deleted IS NULL", (now(),))
+        log("kill_switch_purge", deleted=n)
+
+    WATCH_SEC = 10
 
     def watcher(self):
-        """While the kill file exists: purge every 10 s. Also charges commands nobody polled to completion."""
+        """Thread (THREADS "watcher"), every WATCH_SEC: while the kill file exists, purge; then charge commands nobody
+        polled to completion. The purge and each command's charge run in their own try, so a failure (the pool not
+        answering, ENOSPC or a full database while the disk is full) is logged at most once a minute, counted in
+        /healthz, and the rest of the pass still runs. Its log lines never raise (Log), so a full log disk cannot end
+        it; a log line that once raised here ended this thread, and with it the kill switch's purge."""
         while True:
+            clean = True
             if self.killed():
-                n = self.purge()
-                log("kill_switch_purge", deleted=n)
+                clean &= THREADS.guard("watcher", "purge", self.purge)
             with self.lock:
                 stale = [k for k, (_, t0) in self.pending.items() if now() - t0 > self.cfg["max_ttl_min"] * 60]
             for k in stale:
-                self.finish_cmd(k)
-            time.sleep(10)
+                clean &= THREADS.guard("watcher", "charge", self.finish_cmd, k, sid=k[0])
+            THREADS.done("watcher", clean)
+            time.sleep(self.WATCH_SEC)
 
     # -- command seconds -------------------------------------------------------
     def charge(self, user_id, secs, sid, note):
@@ -313,13 +322,19 @@ class Front:
 
 
 FRONT = None
-LOGF = sys.stderr
+LOG = Log(None)  # stderr; main() opens --log
+THREADS = Threads("front", log=lambda msg, **kv: LOG(msg, **kv))
 
 
 def log(msg, **kv):
-    LOGF.write("[%s] %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg,
-                                 " ".join("%s=%s" % (k, json.dumps(v)) for k, v in kv.items())))
-    LOGF.flush()
+    """One line in the front's log. Never raises: a line the disk refuses is dropped and counted (gateway.Log)."""
+    return LOG(msg, **kv)
+
+
+def thread_report():
+    """THREADS.report() without each thread's error text: /healthz is public, and an error can name a host path. The
+    text is in the log (`watcher_error`, `thread_died`)."""
+    return {name: {k: v for k, v in t.items() if k != "last_error"} for name, t in THREADS.report().items()}
 
 
 # ---------------------------------------------------------------- create rewriting
@@ -638,7 +653,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "<p>Not affiliated with or endorsed by Daytona Platforms, Inc.</p>") % rows
             return self._send(200, PAGE % body, "text/html")
         if u.path == "/healthz":
-            return self._send(503 if F.killed() else 200, {"ok": not F.killed()})
+            return self._send(503 if F.killed() else 200, {"ok": not F.killed(), "threads": thread_report()})
         if u.path == "/login":
             nonce = secrets.token_urlsafe(16)
             ts = str(int(now()))
@@ -1123,7 +1138,7 @@ def admin(F, cmd, args):
 
 
 def main():
-    global FRONT, LOGF
+    global FRONT, LOG
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True, help="JSON file; keys and defaults in DEFAULTS")
     ap.add_argument("--log", default=None)
@@ -1136,12 +1151,12 @@ def main():
     if unknown:
         raise SystemExit("unknown config keys: %s" % ", ".join(sorted(unknown)))
     if a.log:
-        LOGF = open(a.log, "a", buffering=1)
+        LOG = Log(a.log)
     FRONT = Front(cfg)
     if a.cmd != "serve":
         return admin(FRONT, a.cmd, a.args)
     signal.signal(signal.SIGUSR1, lambda *_: open(FRONT.kill_file, "a").close())
-    threading.Thread(target=FRONT.watcher, daemon=True).start()
+    THREADS.start("watcher", FRONT.watcher, period=Front.WATCH_SEC)
     log("start", bind=cfg["bind"], port=cfg["port"], inner=cfg["inner_url"], public=cfg["public_url"])
     ThreadingServer((cfg["bind"], cfg["port"]), Handler).serve_forever()
 
