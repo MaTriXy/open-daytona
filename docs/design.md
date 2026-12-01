@@ -200,9 +200,9 @@ kernel OOM killer:
 - After a kill it chooses no other victim until this one has exited and its memory has been released, as the kernel
   picks no new victim while one is still exiting. A SIGKILL lands only when the victim's current system call
   returns, so one large `read()` can keep filling memory for seconds after the kill.
-- It kills nothing while the live processes' RSS together is under the limit: the charge is then memory of a process
-  that exited (an allocator that finished while the victim was being chosen) and is about to be released. Memory no
-  process's RSS shows (tmpfs) is left to the hard line below.
+- It kills nothing while every process is accounted for and together they hold under half the limit: the charge is
+  then memory of a process that exited (an allocator that finished while the victim was being chosen) and is about
+  to be released. Memory no process's RSS shows (tmpfs) is left to the hard line below.
 - A sandbox past 1.5x its limit plus 1 GiB gets its busiest process (most CPU time in the `runsc ps` table) killed
   from outside (`runsc kill --pid`), to protect the node from a runaway allocator.
 - When that cannot work, because `runsc ps` fails, times out or names nothing but PID 1, or because the sandbox is still

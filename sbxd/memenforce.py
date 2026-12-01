@@ -28,9 +28,9 @@ No other victim is chosen until this one has left the process table (or is a zom
 falling, or the charge is back under the limit, as the kernel picks no new victim while one is still exiting. A
 SIGKILL lands only when the victim's current system call returns, so a process inside one large read() keeps filling
 memory for seconds after it is killed, and judging again on a timer would kill a bystander. For the same reason
-nothing is killed while the live processes' VmRSS together is under the limit and every one is accounted for (read
-now, or idle and read before): the charge is then memory of a process that exited (an allocator that finished while
-its victim was being chosen), not yet released.
+nothing is killed while the live processes' VmRSS together is under HELD_SHARE of the limit and every one is
+accounted for (read now, or idle and read before): the charge is then memory of a process that exited (an allocator
+that finished while its victim was being chosen), not yet released.
 
 Measured on a cluster node (16 cores, runsc release-20261123.0-62-devpts-isig1-cow1), 40 trials each of dd's 1.5 GiB
 read in a 1 GiB sandbox with a sleeping bystander: dd killed in 36, no other process ever killed, kill p50 6 ms and
@@ -78,6 +78,7 @@ READ_RETRY_TIMEOUT = 30  # `runsc kill`, and a second try at `runsc ps` that tim
 READ_FAST = 0.15  # longest wait for a process's status while choosing (a cluster node answers in ~5 ms)
 READ_BUDGET = 0.2  # longest time for all status reads of one choice
 BUSY_C = 50  # `runsc ps` C (recent CPU %) at which a process counts as running
+HELD_SHARE = 0.5  # processes accounted for holding under this share of the limit: the charge is released memory
 MIN_CPU_PER_GB = 0.05  # CPU seconds a process needs at least to have written 1 GB (dd: ~0.6 s for 1 GB)
 
 ap = argparse.ArgumentParser()
@@ -269,7 +270,7 @@ class Sb:
             for p in list(sts):
                 if p not in table:
                     del sts[p]
-            return self._judge(table, sts, limit, max(self.used, limit) if snapshot else self.used)
+            return self._judge(table, sts, limit, max(self.used, limit) if snapshot else self.used, guard=not snapshot)
 
         v = judge()
         for _ in range(3 if v == "undecided" else 0):  # a process just started: C settles over a few ps
@@ -278,6 +279,13 @@ class Sb:
             v = judge()
             if v != "undecided":
                 break
+        stale = [p for p in table if sts.get(p) == "skipped" and p in self.known and table[p]["C"] < BUSY_C]
+        if v is None and stale and not snapshot:  # no victim by last reads: read them now (an idle-looking process
+            for p in stale:                       # that allocates in bursts, under BUSY_C, grows between reads)
+                del sts[p]
+            if not read(stale):
+                return None
+            v = self._judge(table, sts, limit, self.used)
         running = [p for p in table if table[p]["C"] >= BUSY_C]
         if v == "undecided" and running and not snapshot:  # a snapshot never reads them: it would stall
             if not read(running):
@@ -285,7 +293,7 @@ class Sb:
             v = self._judge(table, sts, limit, self.used)
         return None if v == "undecided" else v
 
-    def _judge(self, table, sts, limit, charge):
+    def _judge(self, table, sts, limit, charge, guard=True):
         """choose_victim's verdict from the statuses read (dict), not read ("timeout"/"skipped") or gone (None):
         (pid, status, unread, held), None (no process to kill) or "undecided". `charge` is what the sandbox holds
         when the verdict is used: now at the limit, and the limit itself for a snapshot, taken below it (judged at
@@ -308,9 +316,10 @@ class Sb:
             if best_score is None or score > best_score:
                 best, best_score = (pid, st, unread, held), score
         if not unknown:
-            # every process accounted for (read now or idle and read before): if together they hold less than the
-            # limit, the charge past it is an exited process's memory not yet released, and nobody is the victim
-            return best if held + (REST_CHARGE or 0) > limit else None
+            # every process accounted for (read now or idle and read before): if together they hold under
+            # HELD_SHARE of the limit, the charge past it is an exited process's memory not yet released, and nobody
+            # is the victim (VmRSS sums to somewhat less than the charge: sandbox overhead and tmpfs are in no RSS)
+            return best if not guard or held + (REST_CHARGE or 0) > HELD_SHARE * limit else None
         rest = max(0, charge - (REST_CHARGE or 0) - held)
         if best and rest >> 10 <= best[1]["rss_kb"]:
             return best  # no process never read can be larger than the largest one read
@@ -401,11 +410,11 @@ class Sb:
                     self.wait_released(limit, t0)
                     return
                 pid, st, unread, held = v
-                if held + (REST_CHARGE or 0) <= limit and not [p for p in unread if p not in self.known]:
+                if held + (REST_CHARGE or 0) <= HELD_SHARE * limit and not [p for p in unread if p not in self.known]:
                     # the processes left hold too little to be over the limit: the charge is memory of a process that
                     # exited meanwhile, not yet released (tmpfs, which no RSS shows, is left to the backstop)
                     LOG("oom_kill_none", id=self.id, used_mb=used >> 20, limit_mb=limit >> 20, held_mb=held >> 20,
-                        why="live processes hold less than the limit", choose_secs=round(time.time() - t0, 3),
+                        why="live processes hold under HELD_SHARE of the limit", choose_secs=round(time.time() - t0, 3),
                         snapshot=snap_note, timing=self.timing)
                     self.wait_released(limit, t0)
                     return

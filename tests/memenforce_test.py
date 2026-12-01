@@ -437,6 +437,19 @@ s.used, s.busy = 1100 << 20, True
 s.oom_kill(1100 << 20, me.GB)
 check("exited_allocator_cached_bystanders_kept", sim()["kills"] == [], sim()["kills"])
 
+# a process that allocates in bursts (C 30, idle-looking) read at 100 MB earlier, at 1 GB now: the last reads give no
+# victim, so it is read again at the limit, and it is the victim
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 20: ("python3", 1000 << 10, None, 0.1)}
+s, sim = simbox("bursty", procs)
+s.known = {3: {"rss_kb": 2600, "adj": 0, "comm": "sleep", "state": "S"},
+           20: {"rss_kb": 100 << 10, "adj": 0, "comm": "python3", "state": "S"}}
+S = sim()
+S["procs"]["20"]["c"] = 30
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used = 1100 << 20
+v = s.choose_victim(me.GB)
+check("bursty_allocator_reread_at_limit", v and v[0] == 20 and v[1]["rss_kb"] == 1000 << 10, v and v[:2])
+
 # a status read from before an exec (pid 20 was a shell, now dd) is not used for dd
 procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 20: ("dd", 1536 << 10, None, 0.1, LATE)}
 s, sim = simbox("exec-cache", procs)
