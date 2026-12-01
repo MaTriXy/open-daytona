@@ -22,9 +22,15 @@ Ubuntu 23.10 and later an administrator has to set `kernel.apparmor_restrict_unp
 
 Each sandbox is a `runsc run --detach` of an OCI bundle:
 
-- `--ignore-cgroups`, `--overlay2=root:dir=<sandbox>/upper,size=<disk_gb>g`: the cached image rootfs is a shared
-  read-only lower layer; writes go to the sandbox's own disk-backed filestore, capped at `disk_gb`, so a full disk is
-  ENOSPC inside that sandbox only.
+- `--ignore-cgroups`, `--overlay2=root:dir=<sandbox>/upper,size=<layer>m`: the cached image rootfs is a shared
+  read-only lower layer; writes go to the sandbox's own disk-backed filestore, so a full disk is ENOSPC inside that
+  sandbox only. The layer holds `disk_gb` for the sandbox, as a hosted sandbox's quota counts only what the sandbox
+  writes, plus two things of the daemon's own: the image's non-root files, which replaying their owners copies up at
+  start (`owners_file_bytes` in the image's meta, plus a page per entry), and a reserve of `--disk-reserve-mb` (16 MiB),
+  a file at `/var/lib/sbxd/disk-reserve` written at start. The layer counts pages, so a sandbox that fills its disk
+  leaves nothing free; a hosted sandbox's XFS project quota refuses the write that would cross the quota and often
+  keeps the rest of it free, and a grader can still upload its tests there. So a file API write that meets a full
+  disk deletes the reserve once and writes again; a sandbox that deletes the reserve itself has that much more disk.
 - Docker's default capability set, a keep-alive `sh` as PID 1, a 64 MiB `/dev/shm`, the host's `resolv.conf` (or
   systemd-resolved's upstream list when the host points at a loopback stub, which a sandbox cannot reach; under
   `--net-mode egress`, one naming no host nameserver or search domain), and a per-sandbox `/etc/hosts` whose

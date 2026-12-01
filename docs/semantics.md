@@ -8,7 +8,7 @@ The middle column describes a typical cgroup-based hosted sandbox service.
 | CPU | `nproc` shows the host's CPUs; a `cpu.max` quota holds the sandbox to `cpu` cores | `nproc` shows 48 CPUs by default; `/sys/fs/cgroup/cpu.max` shows the `cpu` quota (read-only, so thread pools such as joblib's size from it); the sandbox runs on `max(cpu, 4)` pinned cores shared with other sandboxes, with no quota within them |
 | Working directory | the image's WORKDIR, else the user's home | the same |
 | Network | own network namespace; inbound access through preview URLs or published ports | own gVisor network stack; outbound TCP and UDP through the node; no inbound connections; `network_block_all` for none |
-| Disk | per-sandbox quota | per-sandbox overlay capped at `disk_gb`; past it, ENOSPC inside that sandbox only |
+| Disk | per-sandbox quota on what the sandbox writes; the write that would cross it fails, often leaving some of it free | `disk_gb` free at start, the image's files not counted; past it, ENOSPC inside that sandbox only; a file write through the API still has 16 MiB after the sandbox filled its disk |
 
 Commands return stdout and stderr merged, with output over 8 MiB cut to its head and tail, and exit code 124 on
 timeout. A sandbox nobody has called for `idle_ttl_sec` (default 900 s) is deleted, which reaps the sandboxes of

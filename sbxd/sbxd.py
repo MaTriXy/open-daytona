@@ -25,12 +25,13 @@ API (every request carries `Authorization: Bearer <token>`; JSON unless noted):
   POST   /v1/prebuild                       {path}: make the images of a task list present (see ImageCache.prebuild)
 
 How a sandbox runs: `runsc --ignore-cgroups --network=sandbox --network-proxy-path=<sock dir>/<cid>.sock
---overlay2=root:dir=<sbx>/upper,size=<disk>g` (the daemon runs as root of a user namespace, `unshare -Ur`; see
+--overlay2=root:dir=<sbx>/upper,size=<layer>m` (the daemon runs as root of a user namespace, `unshare -Ur`; see
 Sandbox.start_network for the private network: each sandbox has its own gVisor netstack, loopback and port space, and
 reaches out through a netgofer in the node's network namespace; network_block_all gives --network=none; --net-mode
 egress reaches only the hosts of --egress-allow, through egressproxy.py (docs/design.md, "Network"); --net-mode
 host gives `runsc --rootless --network=host`) on an OCI bundle whose root is the cached image rootfs (shared read-only lower; every write lands in the sandbox's own
-disk-backed filestore under <sbx>/upper, capped at disk_gb, so a full disk is ENOSPC inside that sandbox only). Docker's
+disk-backed filestore under <sbx>/upper, which holds disk_gb for the sandbox plus the image's files that start copies up
+and the file API's reserve (disk_meta, fill_reserve), so a full disk is ENOSPC inside that sandbox only). Docker's
 default capability set; the host's resolv.conf bound in (--net-mode egress: one naming no host nameserver or search
 domain), and a per-sandbox /etc/hosts (10.88.0.2 and the hostname, a UUID). The image has a placeholder in /tmp so runsc keeps /tmp
 on the overlay instead of mounting a sentry-memory tmpfs there.
@@ -66,6 +67,9 @@ DOCKER_CAPS = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP
                "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT",
                "CAP_KILL", "CAP_AUDIT_WRITE"]
 TMP_PLACEHOLDER = ".sbx-keep"
+# --disk-reserve-mb: a file this size in the sandbox's layer, on top of disk_gb, that a file API write deletes when it
+# meets ENOSPC (Sandbox.put_file)
+DISK_RESERVE_PATH = "/var/lib/sbxd/disk-reserve"
 # --net-mode egress default allowlist: package indexes and code/model hosts
 DEFAULT_EGRESS_ALLOW = ",".join([
     "pypi.org", "files.pythonhosted.org", "deb.debian.org", "security.debian.org", "archive.ubuntu.com",
@@ -939,7 +943,7 @@ class Sandbox:
         nv = ["--nvproxy"] + SRV.nvproxy_flags if m.get("gpus") else []
         plat = platform_flags(SRV.a.platform, bool(m.get("gpus")))
         return [SRV.runsc] + rootless + debug + panic + nv + plat + ["--ignore-cgroups"] + net + [
-                "--overlay2=root:dir=%s,size=%dg" % (os.path.join(self.d, "upper"), int(m["disk_gb"])),
+                "--overlay2=root:dir=%s,size=%dm" % (os.path.join(self.d, "upper"), layer_mb(m)),
                 "--root=" + self.state_dir] + list(a)
 
     def start_network(self):
@@ -1140,7 +1144,24 @@ class Sandbox:
         if m.get("image_key"):
             self.apply_owners(SRV.images.owners(m["image_key"]))
         self.phases["owners"] = round(now() - t_p, 3)
+        if m.get("disk_reserve_mb"):
+            t_p = now()
+            self.fill_reserve()
+            self.phases["reserve"] = round(now() - t_p, 3)
         return round(now() - t0, 2)
+
+    def fill_reserve(self):
+        """Write the disk reserve (disk_meta): disk_reserve_mb of zeros at DISK_RESERVE_PATH. The layer counts pages, so
+        the file takes that much of it, and the sandbox has disk_gb to fill as on a hosted one. A full layer then
+        leaves nothing free, where a hosted sandbox's filesystem (XFS under a project quota) refuses the write that
+        hits the quota and often keeps the rest of it free (240 KB to 3 MB measured after `dd bs=1M` filled
+        10 GiB), so a grader could still upload its tests there; put_file deletes the reserve to get that room."""
+        mb = int(self.meta["disk_reserve_mb"])
+        r = self.bexec(["/bin/sh", "-c", 'mkdir -p "${1%/*}" && head -c "$2" /dev/zero > "$1" && chmod 0400 "$1"',
+                        "sh", DISK_RESERVE_PATH, str(mb << 20)], timeout=120)
+        if r["rc"] != 0:  # an image without sh or head: its sandbox keeps the reserve as free disk instead
+            LOG("disk_reserve_failed", id=self.id, rc=r["rc"], out=r["out"][-300:])
+            self.meta["disk_reserve_mb"] = 0
 
     def checkpoint_stop(self):
         """Stop: checkpoint the sandbox to <sbx>/ckpt (`runsc checkpoint`: its memory and its writable layer, which
@@ -1458,6 +1479,14 @@ class Sandbox:
             script += ' && chown "$2": "$1"'
         argv = self.R("exec", "--cwd", "/", self.cid, "/bin/sh", "-c", script, "sh", path, user or "root")
         r = builder.run(argv, timeout=300, input=data)
+        if r["rc"] != 0 and "No space left" in r["out"] and self.meta.get("disk_reserve_mb") \
+                and not self.meta.get("disk_reserve_released"):
+            # the sandbox filled its disk: free the reserve (fill_reserve) once and write again
+            rm = self.bexec(["rm", "-f", DISK_RESERVE_PATH], timeout=60)
+            self.meta["disk_reserve_released"] = now()
+            self.save()
+            LOG("disk_reserve_released", id=self.id, path=path, bytes=len(data), rm_rc=rm["rc"])
+            r = builder.run(argv, timeout=300, input=data)
         if r["rc"] != 0:
             if not self.alive():
                 self.read_enforce_state()
@@ -1930,6 +1959,21 @@ def _owned_bytes(rootfs, owners):
     return tot
 
 
+def disk_meta(img, disk_gb, reserve_mb):
+    """A task sandbox's layer sizing (layer_mb). A hosted sandbox's disk quota counts only what the sandbox writes: a
+    10 GiB sandbox shows 10 GiB free. Here the layer also takes the image's non-root files, which replaying their
+    owners copies up at start (Sandbox.apply_owners; up to 218 MB in one image measured), so owned_mb adds their bytes,
+    plus a page per entry for the layer's page rounding; disk_reserve_mb is the file API's reserve."""
+    owned = int(img.get("owners_file_bytes") or 0) + 4096 * int(img.get("owners_n") or 0)
+    return {"disk_gb": int(disk_gb), "owned_mb": (owned + (1 << 20) - 1) >> 20, "disk_reserve_mb": int(reserve_mb)}
+
+
+def layer_mb(m):
+    """MiB the sandbox's writable layer may hold (runsc --overlay2 size=): disk_gb, plus owned_mb and disk_reserve_mb
+    (disk_meta) when the sandbox has them."""
+    return int(m["disk_gb"]) * 1024 + int(m.get("owned_mb") or 0) + int(m.get("disk_reserve_mb") or 0)
+
+
 # ---------------------------------------------------------------- server state
 
 class Server:
@@ -2135,7 +2179,8 @@ class Server:
             meta = {"id": sid, "image_key": key, "image": body.get("image"), "env": env,
                     "workdir": body.get("workdir") or start_dir(img, body.get("dockerfile"), self.images.rootfs(key)),
                     "labels": body.get("labels") or {},
-                    "cpu": cpu, "memory": mem, "disk_gb": disk, "cpus": cpus,
+                    "cpu": cpu, "memory": mem, "cpus": cpus,
+                    **disk_meta(img, disk, self.a.disk_reserve_mb),
                     "gpus": gpus, "gpu_type": self.gpu_type if gpus else None,
                     "shm_mb": int(body.get("shm_mb") or 0) or None,
                     "network_block_all": bool(body.get("network_block_all")), "net_mode": self.a.net_mode,
@@ -2682,6 +2727,10 @@ def main():
     ap.add_argument("--build-mem-gb", type=float, default=8,
                     help="memory limit of a build sandbox (held like a sandbox's, when --mem-limit is on)")
     ap.add_argument("--build-disk-gb", type=int, default=200, help="disk of a build sandbox")
+    ap.add_argument("--disk-reserve-mb", type=int, default=16,
+                    help="MiB each sandbox's layer holds beyond disk_gb, filled at start by a file that a file API "
+                         "write deletes when it meets a full disk, so a grader can still upload its tests after the "
+                         "sandbox filled its disk (0: none)")
     ap.add_argument("--build-timeout", type=float, default=3600,
                     help="seconds a Dockerfile's steps may take in all; past it the build fails (422)")
     ap.add_argument("--images-cap-gb", type=float, default=0,
