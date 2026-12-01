@@ -969,8 +969,13 @@ class Sandbox:
             st = json.load(open(os.path.join(self.d, "enforce_state.json")))
             self.mem_enforced = st.get("mem_enforced_bytes", 0)
             self.mem_enforced_peak = st.get("mem_enforced_peak_bytes", 0)
-            self.oom_kills = st.get("oom_kills", 0) + st.get("hard_kills", 0)
+            self.oom_kills = st.get("oom_kills", 0) + st.get("hard_kills", 0) + st.get("sandbox_kills", 0)
             self.hard_kills = st.get("hard_kills", 0)
+            sk = st.get("sandbox_kill")
+            if sk and not self.lost:  # memenforce.py's last resort: it SIGKILLed the whole sandbox from the host
+                self.lost = "cause oom: the memory limit killed the whole sandbox at %s MB (limit %s MB): %s" % (
+                    sk.get("used_mb"), sk.get("limit_mb"), sk.get("why"))
+                LOG("sandbox_lost", id=self.id, cause="oom", sandbox_kill=sk)
         except (OSError, ValueError):
             pass
 
@@ -1368,8 +1373,10 @@ class Sandbox:
             if rc not in (0, 124) and not out:  # a failure that says nothing: keep what the daemon saw of it
                 LOG("exec_silent_fail", id=self.id, rc=rc, secs=round(now() - t0, 3), alive=self.alive())
             if rc not in (0, 124) and not self.alive():
-                self.lost = "sandbox process gone (exec rc=%s): %s" % (rc, out[-300:].decode("utf-8", "replace"))
-                LOG("sandbox_lost", id=self.id, rc=rc)
+                self.read_enforce_state()  # a kill by the memory limit names the cause
+                if not self.lost:
+                    self.lost = "sandbox process gone (exec rc=%s): %s" % (rc, out[-300:].decode("utf-8", "replace"))
+                    LOG("sandbox_lost", id=self.id, rc=rc)
         except Exception as e:
             out = ("[sbx: exec failed in the daemon: %r]" % e).encode()
             rc = 255
@@ -1390,7 +1397,8 @@ class Sandbox:
         r = builder.run(argv, timeout=300, input=data)
         if r["rc"] != 0:
             if not self.alive():
-                self.lost = "sandbox process gone during write_file"
+                self.read_enforce_state()
+                self.lost = self.lost or "sandbox process gone during write_file"
                 raise ApiError(410, self.lost)
             raise ApiError(500, "write_file failed rc=%s: %s" % (r["rc"], r["out"][-800:]))
 
@@ -1405,7 +1413,8 @@ class Sandbox:
             raise ApiError(504, "read_file timed out")
         if p.returncode != 0:
             if not self.alive():
-                self.lost = "sandbox process gone during read_file"
+                self.read_enforce_state()
+                self.lost = self.lost or "sandbox process gone during read_file"
                 raise ApiError(410, self.lost)
             raise ApiError(404, "cannot read %s" % path)
         return data
@@ -2213,6 +2222,7 @@ class Server:
                     elif sb.lost and idle > 600:
                         reason = "lost"
                     elif n % 6 == 0 and sb.sentry_pid is None and not sb.alive():
+                        sb.read_enforce_state()
                         sb.lost = sb.lost or "sandbox process gone"
                         LOG("sandbox_lost", id=sb.id)
                     if reason:
