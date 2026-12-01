@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build the runsc that sbxd/install_runsc.sh installs by default: gVisor release-20261116.0 (its first commit on the
-# `go` branch, a plain Go module with generated files checked in, built with `go build`, no Bazel) plus two patches:
+# Build the runsc that sbxd/install_runsc.sh installs by default: gVisor at release-20261123.0-62 (a commit on its `go`
+# branch, a plain Go module with generated files checked in, built with `go build`, no Bazel; the first one whose
+# nvproxy supports NVIDIA driver 615.71.10, google/gvisor#17018, so GPU sandboxes run on such nodes) plus two patches:
 # patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062, and
 # patches/cow-break-page-granular.patch, which copies only the written pages on a copy-on-write break, as Linux does
 # (upstream copies the 2 MiB around them, so forked workers hold far more memory than under Linux; docs/design.md).
@@ -22,11 +23,11 @@ set -euo pipefail
 arch=${1:-amd64}
 case "$arch" in amd64) upstream_arch=x86_64 ;; *) echo "only amd64 is supported (see the header)" >&2; exit 2 ;; esac
 root=$(cd "$(dirname "$0")/.." && pwd)
-commit=aab1e89c78fd72456df0b34dd5f38f4d21cea0b7   # go branch: "Merge release-20261116.0-3-g1f33fe300 (automated)"
-release=20261116.0                                  # the upstream release whose C sidecars ship alongside
+commit=2b28ba4fface1d0ee0136c84da507d93c91e41e1   # go branch: "Merge release-20261123.0-62-gd6f0d4762 (automated)"
+release=20261123.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261116.0-devpts-isig1-cow1
+label=release-20261123.0-62-devpts-isig1-cow1
 patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
 cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933"
 work=$root/tmp/runsc-build

@@ -2,7 +2,8 @@
 # Install gVisor (runsc and its helpers in gvisor-bin/) and a static busybox for the image builder into <dest>/bin
 # (default: the repository root).
 #
-# By default on x86_64, runsc comes from this repository's GitHub release: gVisor release-20261116.0 plus two patches,
+# By default on x86_64, runsc comes from this repository's GitHub release: gVisor at release-20261123.0-62 (the first
+# commit whose nvproxy supports NVIDIA driver 615.71.10, so GPU sandboxes run on such nodes) plus two patches,
 # the devpts fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal
 # can raise no SIGINT; docs/known-gaps.md) and patches/cow-break-page-granular.patch (without it, forked workers hold
 # several times the memory they hold under Linux; docs/design.md, "Memory"). scripts/build_runsc_patched.sh rebuilds it
@@ -15,7 +16,7 @@
 # BUSYBOX_SHA256, or BUSYBOX_PATH (a static busybox already on disk, e.g. from a busybox-static package).
 #
 # usage: install_runsc.sh [--upstream] [dest dir]
-#   env: SBX_RUNSC_UPSTREAM=1, GVISOR_RELEASE (upstream only, default 20261116.0), BUSYBOX_URL + BUSYBOX_SHA256,
+#   env: SBX_RUNSC_UPSTREAM=1, GVISOR_RELEASE (upstream only, default 20261123.2), BUSYBOX_URL + BUSYBOX_SHA256,
 #        BUSYBOX_PATH
 set -euo pipefail
 UPSTREAM=${SBX_RUNSC_UPSTREAM:-}
@@ -31,9 +32,9 @@ case "$ARCH" in
     fi ;;
   *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1 ;;
 esac
-LABEL=release-20261116.0-devpts-isig1-cow1
-PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261116.0-devpts-isig1-cow1/runsc-$LABEL-amd64.tar.gz
-PATCHED_SHA256=6eeae7e58bc50e97888bad16abee0113fe8d0626bdeb362471b497b3adb78750
+LABEL=release-20261123.0-62-devpts-isig1-cow1
+PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261123.0-62-devpts-isig1-cow1/runsc-$LABEL-amd64.tar.gz
+PATCHED_SHA256=f58095bb78c3e640e2b1cb0f35e1d4736d5d18aece0487b563609e4180f55393
 if [ "$ARCH" = x86_64 ]; then
   BUSYBOX_URL=${BUSYBOX_URL:-https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox}
   BUSYBOX_SHA256=${BUSYBOX_SHA256:-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}
@@ -45,7 +46,7 @@ tmp=$(mktemp -d "$DEST/.install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 if [ -n "$UPSTREAM" ]; then
-  REL=${GVISOR_RELEASE:-20261116.0}
+  REL=${GVISOR_RELEASE:-20261123.2}
   URL=https://storage.googleapis.com/gvisor/releases/release/$REL/$ARCH
   curl -fsSL -o gvisor.tar.bz2 "$URL/gvisor.tar.bz2"
   curl -fsSL -o gvisor.tar.bz2.sha512 "$URL/gvisor.tar.bz2.sha512"

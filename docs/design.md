@@ -136,8 +136,9 @@ A create with `gpu=N` takes N free GPUs for the sandbox's whole life and runs it
    what it may open.
 
 The image's CUDA runtime must be one the host driver supports, as under Docker. nvproxy supports a list of driver
-versions (`runsc nvproxy list-supported-drivers`); a driver newer than the installed runsc knows needs a newer
-gVisor release (`GVISOR_RELEASE=<release> sbxd/install_runsc.sh --upstream <dir>`), or
+versions (`runsc nvproxy list-supported-drivers`); the runsc `install_runsc.sh` installs lists 39 versions, from
+535.129.03 to 620.70.06 (615.71.09, 615.71.10 and 615.78.08 among them). A newer driver needs a newer gVisor release
+(`GVISOR_RELEASE=<release> sbxd/install_runsc.sh --upstream <dir>`, without this repository's runsc patches), or
 `--nvproxy-flags=--nvproxy-allow-unsupported-driver` at your own risk. `--nvproxy-flags` passes any other runsc flag
 to GPU sandboxes. A GPU sandbox cannot be stopped: gVisor's checkpoint does not cover nvproxy.
 

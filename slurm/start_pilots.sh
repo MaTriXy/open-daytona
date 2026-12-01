@@ -8,7 +8,7 @@
 # Config: open-daytona.env (SBX_PARTITION, SBX_TIME, SBX_EXCLUDE, ...). SBX_PREBUILD=<jsonl of task rows, or a directory
 # of specs, readable on the nodes> makes each pilot prebuild those images before it takes creates.
 # GPU pilots: SBX_GRES=gpu:2 (or gpu:<type>:2) asks each pilot for GPUs, which its daemon hands to GPU sandboxes; with
-# SBX_RUNSC_DIR=<dir holding runsc and gvisor-bin> for a runsc whose nvproxy supports the nodes' driver (docs/slurm.md).
+# SBX_RUNSC_DIR=<dir holding runsc and gvisor-bin> when the default runsc's nvproxy lacks the nodes' driver (docs/slurm.md).
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 [ $# -gt 0 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
