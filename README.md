@@ -166,7 +166,9 @@ and its CPU is a set of pinned cores; creates beyond the pool's CPU capacity wai
 - [No Docker-in-Docker](docs/known-gaps.md#no-docker-in-docker), so no docker compose tasks.
 - [GPU sandboxes](docs/known-gaps.md#gpu-sandboxes-nvidia-one-node-no-stop): NVIDIA only, through gVisor's nvproxy; all of a sandbox's GPUs on one node; no stop and start.
 - [CPU is limited by core pinning](docs/known-gaps.md#cpu-is-limited-by-core-pinning), with no quota: a sandbox can use idle neighbors' cores.
-- [The memory limit is polled](docs/known-gaps.md#memory-limit-is-polled) and can overshoot; fork-heavy tasks need more memory.
+- [The memory limit is polled](docs/known-gaps.md#memory-limit-is-polled) and can overshoot.
+- [Memory-mapping churn](docs/known-gaps.md#memory-mapping-churn) and many small file reads run slower than natively.
+- [Network throughput](docs/known-gaps.md#network-throughput) per connection is below the node's.
 - [Dockerfiles](docs/known-gaps.md#dockerfile-coverage): one FROM stage, and a few instructions unsupported.
 - [Cold image builds](docs/known-gaps.md#cold-builds) take tens of seconds to minutes per image, once per pool.
 - [C-c after typed-ahead input](docs/known-gaps.md#c-c-behind-an-unread-terminal-line) raises no SIGINT on upstream gVisor; the default x86_64 runsc fixes it.

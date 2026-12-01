@@ -29,6 +29,19 @@ only the written pages, as Linux does, and holds forked workers to about their L
 faults when children write most of what they inherited ([design](design.md#memory)). With `--upstream`, and always on
 aarch64, the gap remains.
 
+## Memory-mapping churn
+
+Under gVisor every `mmap`, `munmap` and page fault goes through its kernel and costs far more than under Linux; plain
+computation runs at native speed. Work that maps and unmaps memory at a high rate slows down: CPython recursing back
+and forth across a 16 KiB frame-stack chunk boundary maps and unmaps that chunk on every crossing (529,000 times in
+15 s in one Terminal-Bench 2.0 task), and ran about 2x slower than natively with the same binary. Many small file reads
+(SQLite reading a large database through a small page cache) add about 30%.
+
+## Network throughput
+
+One connection out of a sandbox carried 42 to 44 MB/s where the node itself carried 92 to 196 MB/s (a 900 MB
+download, same node, same minute). Slow servers are unaffected.
+
 ## Dockerfile coverage
 
 Dockerfile coverage: one FROM stage; no `ADD <url>`, archive auto-extraction, zstd layers or `COPY --chmod`.

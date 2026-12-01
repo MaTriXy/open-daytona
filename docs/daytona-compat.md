@@ -113,20 +113,34 @@ The 15 tasks that did not pass:
   rstan-to-pystan, whose reference solutions pin versions of `dpkg-dev` and `curl`, and make-doom-for-mips, whose
   image carries outdated package lists. They would fail on any backend today; that is inferred and was not checked on
   Daytona.
-- 6 trace to the pool, open-daytona or the machines it ran on, rather than to the task:
-  - count-dataset-tokens: its 24 worker processes reached the task's memory limit and were killed. Fork-heavy work
-    takes more memory under gVisor ([known gaps](known-gaps.md#memory-limit-is-polled)). A rerun failed the same way.
-  - caffe-cifar-10: the CIFAR-10 download ran at about 110 to 130 KB/s inside the sandbox and hit the 1200 s agent
-    timeout. Whether the pool's outbound network or gVisor's network stack set that rate was not separated. A rerun
-    failed the same way.
-  - query-optimize: the verifier's SQLite queries ran past its 900 s timeout. The cause is presumed to be gVisor's
-    file I/O or CPU cost and was not measured. A rerun failed the same way.
-  - schemelike-metacircular-eval: 2 test cases of the metacircular interpreter did not match the expected output;
-    the cause is not known. A rerun at 6 trials at a time failed the same way.
-  - portfolio-optimization: at 24 trials at a time the solution reached a 1.16x speedup where the test requires
-    1.2x ([known gaps](known-gaps.md#cpu-is-limited-by-core-pinning)). It passed in a rerun at 6 trials at a time.
-  - pytorch-model-recovery: pulling its image from Docker Hub failed with a broken pipe, and that run's daemon kept
-    the failure for 10 minutes instead of retrying. It passed in a rerun.
+- 6 trace to the pool, open-daytona or the machines it ran on, rather than to the task. Each was measured
+  afterwards on the pool's nodes (Xeon Gold 5320 and 5220R, 2.2 GHz), natively and in a sandbox on the same node:
+  - count-dataset-tokens: its 24 forked tokenizer workers were killed at the task's 2 GB limit. Upstream gVisor
+    copies 2 MiB on every copy-on-write break; the reference solution held 4,423 MB under it, 897 MB natively. The
+    default runsc now copies only the written pages and the same run holds 830 MB
+    ([design](design.md#memory)).
+  - caffe-cifar-10: the task downloads CIFAR-10 (170 MB) from a server that sends about 100 to 160 KB/s per
+    connection to any client: 130 and 161 KB/s natively on a pool node and 136 and 158 KB/s in a sandbox on the same
+    node, and about 105 KB/s from other machines. At that rate the download takes 18 to 28 minutes, and with the
+    build before it the run outlasts the 1200 s agent timeout. The task fails wherever that server is this slow;
+    open-daytona does not set the rate.
+  - query-optimize: the verifier runs the task's unoptimized query once, besides about 14 runs of the 5 s golden
+    query and its own setup, all within 900 s. On a pool node that query took 632 s natively and 823 s in a
+    sandbox; the golden query took 4.85 s in both. Most of the time is the query on a 2.2 GHz core (458 s on a
+    recent laptop CPU), and gVisor adds about 30% to it, which carries the verifier past 900 s.
+  - schemelike-metacircular-eval: the test runs each case with a 60 s limit, and one case runs a program through
+    two layers of the metacircular evaluator. With the image's own CPython it took 21 s natively and 43 to 47 s in a
+    sandbox. CPython 3.13 maps and unmaps its 16 KiB frame-stack chunk 529,000 times in that run (with 680,890 page
+    faults), each far costlier under gVisor ([known gaps](known-gaps.md#memory-mapping-churn)). Under 24 trials at
+    a time one run passed 60 s.
+  - portfolio-optimization: the test requires its C path to be 1.2x faster than a pure-Python loop; the C path
+    converts a 5000 x 5000 Python list to an array. In one idle sandbox the ratio was 1.58;
+    with 12 sandboxes running it at once on a 24-core pilot, the C path slowed from 4.4 s to up to 7.0 s while the
+    loop stayed near 7.2 s, and in one round 2 of 12 fell under 1.2
+    ([known gaps](known-gaps.md#cpu-is-limited-by-core-pinning)). It passed in a rerun at 6 trials at a time.
+  - pytorch-model-recovery: pulling its image from Docker Hub failed with a broken pipe on two nodes, and each
+    daemon kept the failure for 10 minutes. It passed in a rerun. The pull now retries a network failure from the
+    same source before giving up ([design](design.md#image-builder)).
 - compile-compcert has no result: the way the test run was scheduled cut off every attempt before the task could
   finish, and it can take up to its 2400 s agent timeout.
 
