@@ -229,6 +229,28 @@ took 14.5 s patched against 3.5 s upstream and 1.7 s natively; `count-dataset-to
 patched against 19.6 s and 19.7 s upstream. `install_runsc.sh --upstream` keeps upstream's behaviour. `set_mem_limit.sh` changes the factor or turns the limit
 off on running pilots.
 
+Small mappings. A program that maps a few pages, writes them and unmaps them in a loop (CPython 3.11+ does it for
+its 16 KiB frame-stack chunk each time recursion crosses a chunk boundary; glibc for blocks above its mmap threshold)
+gets fresh pages from upstream gVisor every time: the unmap hands the pages to a releaser that decommits them, and
+uncommitted allocations never reuse such pages, so the next mapping's first writes fault zero-filled pages in on the
+host again. The default x86_64 runsc carries `patches/recycle-small-waste.patch`: allocations of up to 256 KiB reuse
+freed pages, zeroed by the sentry, and the releaser leaves up to 4 MiB of freed small pages per sandbox in place for
+that (they count toward the sandbox's committed memory; a checkpoint releases them first). The patch carries Go
+tests that `scripts/build_runsc_patched.sh` runs before building; on the unpatched allocator the reuse test fails
+(the freed pages are decommitted). Measured on one node (Xeon Gold 5320), with and without the patch, on both
+platforms ([Platform](#platform)):
+
+| | Linux | systrap | systrap, patched | kvm | kvm, patched |
+|---|---|---|---|---|---|
+| map 16 KiB, write its 4 pages, unmap (per round) | 7.8 µs | 42.8, 44.3 µs | 38.5, 38.8 µs | 30.3, 31.8 µs | 12.2, 12.4 µs |
+| Terminal-Bench 2.0 `schemelike-metacircular-eval`, its slowest case (529,000 such rounds) | 15.5 to 15.9 s | 44.7, 45.6 s | 36.7, 40.3 s | 33.7, 34.0 s | 26.0, 26.0 s |
+
+On other work (another node, Xeon Gold 5220R, systrap) it changed nothing measurable: 8 forked children writing to
+a 512 MiB inherited heap took 0.81 and 0.83 s against 0.84 and 0.86 s patched, peaking at 810 and 811 MB; compiling
+the Python standard library took 3.5 to 3.7 s against 3.2 to 3.4 s; mapping, writing and unmapping 1 MiB blocks (above
+the 256 KiB bound) took 693 and 700 µs per round against 680 and 721 µs. After 200,000 rounds of 16 KiB the sandbox held 41.2 MB
+committed against 37.8 MB without the patch, the difference within the 4 MiB kept.
+
 Typical charge per sandbox under RL rollouts: about 40 MB for an idle agent at a shell prompt with tmux, 1–2 GB
 during a build or test step.
 
@@ -250,6 +272,33 @@ the wider set and every thread of its runsc processes is then narrowed with `sch
   have, and its v2 `cpu.max` starts at `max`.
 - A time quota by SIGSTOP/SIGCONT does not work. It matched a hard quota's throughput, but it crashed 3 of 15
   fresh sandboxes: a stop during systrap's ptrace attach to a new stub panics the sentry.
+
+## Platform
+
+`--platform` picks gVisor's platform for every sandbox of a daemon: `systrap` (the default; any Linux host), `kvm`
+(the daemon's user needs `/dev/kvm` read-write; the daemon refuses to start without it) or `auto` (gVisor's own
+choice: kvm where `/dev/kvm` works and the host is not a VM, else systrap). GPU sandboxes stay on systrap, which is
+what gVisor's GPU guide supports; `auto` does the same by itself. Both platforms keep the rootless model and gVisor's
+isolation; they differ in how the application's system calls and page faults reach the sentry. Measured with the
+same sandbox spec and binaries, the first five rows on a Xeon Gold 5320 node, the next three on a Xeon Gold 5220R
+node:
+
+| | Linux | systrap | kvm |
+|---|---|---|---|
+| `getpid` | 0.12 µs | 3.5 to 3.7 µs | 0.55 µs |
+| map 16 KiB and unmap it, untouched | 2.9 to 3.1 µs | 33.7 to 39.4 µs | 7.8 to 8.4 µs |
+| first write to a fresh page (1 GiB) | 0.5 to 0.8 µs | 2.3 to 2.6 µs | 3.1 to 3.7 µs |
+| random 4 KiB `pread` of a 48 MB file in the image | 2.2 to 2.3 µs | 5.7 to 6.8 µs | 7.5 to 8.2 µs |
+| a fixed slice of a SQLite query that reads its database through a small page cache | 54.2 s | 79.9 s | 83.9, 84.8 s |
+| fork of a 512 MiB heap into 8 children, each writing one byte per 64 KiB | | 0.81, 0.83 s | 0.41, 0.43 s |
+| compiling the Python standard library | | 3.5, 3.7 s | 3.6, 3.9 s |
+| map, write and unmap 1 MiB blocks (per round) | | 693, 700 µs | 985, 1,038 µs |
+
+kvm makes system calls about 6x cheaper and fork twice as fast, and costs a quarter to a half more on first touches
+of new memory and on file reads. Which way a workload goes depends on its mix, so systrap stays the default; set
+`--platform auto` in `SBX_DAEMON_ARGS` on nodes with `/dev/kvm` for syscall-heavy work. A stopped sandbox restores
+under the daemon's current platform, and a checkpoint taken on the other platform has not been tested, so change it
+on a node without stopped sandboxes. Not run: a whole Terminal-Bench 2.0 or RL replay on kvm.
 
 ## Gateway
 

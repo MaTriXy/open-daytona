@@ -167,7 +167,7 @@ and its CPU is a set of pinned cores; creates beyond the pool's CPU capacity wai
 - [GPU sandboxes](docs/known-gaps.md#gpu-sandboxes-nvidia-one-node-no-stop): NVIDIA only, through gVisor's nvproxy; all of a sandbox's GPUs on one node; no stop and start.
 - [CPU is limited by core pinning](docs/known-gaps.md#cpu-is-limited-by-core-pinning), with no quota: a sandbox can use idle neighbors' cores.
 - [The memory limit is polled](docs/known-gaps.md#memory-limit-is-polled) and can overshoot.
-- [Memory-mapping churn](docs/known-gaps.md#memory-mapping-churn) and many small file reads run slower than natively.
+- [Memory-mapping churn, system calls](docs/known-gaps.md#memory-mapping-churn-and-system-calls) and many small file reads run slower than natively.
 - [Network throughput](docs/known-gaps.md#network-throughput) per connection is below the node's.
 - [Dockerfiles](docs/known-gaps.md#dockerfile-coverage): one FROM stage, and a few instructions unsupported.
 - [Cold image builds](docs/known-gaps.md#cold-builds) take tens of seconds to minutes per image, once per pool.
@@ -190,7 +190,7 @@ environment returned across runs. Usage: [replay/README.md](replay/README.md).
 | `slurm/` | pilot job, submit/stop/reload scripts, site config example, optional relay |
 | `replay/` | record–replay parity tools ([`replay/README.md`](replay/README.md)) |
 | `examples/` | asyncio RL harness adapter |
-| `patches/`, `scripts/` | the gVisor patch the default runsc carries, and the script that builds that runsc |
+| `patches/`, `scripts/` | the gVisor patches the default runsc carries, and the script that builds that runsc |
 | `tests/` | single-node smoke test, Daytona SDK test, admission test |
 | `docs/` | quickstart, Slurm pool, results, semantics, known gaps, design, API, relay, Daytona compatibility, public trial; `docs/assets/` holds the README's figures and the script that draws them |
 | [`AGENTS.md`](AGENTS.md), [`skills/`](skills/README.md) | instructions and skills for coding agents |
@@ -224,6 +224,6 @@ If you use open-daytona in your research, please cite it ([CITATION.cff](CITATIO
 ## License
 
 Apache-2.0 ([LICENSE](LICENSE)). gVisor, also Apache-2.0, is not in the source tree. `sbxd/install_runsc.sh` fetches
-`runsc` from this repository's release, built from gVisor's source plus the two patches in `patches/`, and
+`runsc` from this repository's release, built from gVisor's source plus the three patches in `patches/`, and
 checks it against a SHA-256 pinned in the script. With `--upstream` it fetches gVisor's own release and checks its
 published SHA-512.

@@ -29,13 +29,15 @@ only the written pages, as Linux does, and holds forked workers to about their L
 faults when children write most of what they inherited ([design](design.md#memory)). With `--upstream`, and always on
 aarch64, the gap remains.
 
-## Memory-mapping churn
+## Memory-mapping churn and system calls
 
-Under gVisor every `mmap`, `munmap` and page fault goes through its kernel and costs far more than under Linux; plain
-computation runs at native speed. Work that maps and unmaps memory at a high rate slows down: CPython recursing back
-and forth across a 16 KiB frame-stack chunk boundary maps and unmaps that chunk on every crossing (529,000 times in
-15 s in one Terminal-Bench 2.0 task), and ran about 2x slower than natively with the same binary. Many small file reads
-(SQLite reading a large database through a small page cache) add about 30%.
+Under gVisor every system call, `mmap`, `munmap` and page fault goes through its kernel; plain computation runs at
+native speed. With the default systrap platform a system call cost 3.5 µs where Linux takes 0.12 µs, and mapping and
+unmapping 16 KiB 34 to 39 µs against 3 µs. CPython recursing back and forth across a 16 KiB frame-stack chunk boundary
+maps and unmaps that chunk on every crossing (529,000 times in one Terminal-Bench 2.0 case), which ran 2.6x to 2.9x
+slower than natively on two nodes. The default runsc's reuse of freed small pages brings that case to 2.3x to 2.6x,
+and with `--platform kvm` (on nodes with a usable `/dev/kvm`) to 1.7x ([design](design.md#platform)). Many small
+file reads (SQLite reading a database through a small page cache) add 30 to 50%, and kvm does not help them.
 
 ## Network throughput
 
@@ -56,7 +58,7 @@ C-c behind an unread terminal line: upstream gVisor raises no SIGINT for C-c onc
 unread on a tty (keys sent to a tmux pane while a command runs). The fix is proposed as
 [gvisor/gvisor#18062](https://github.com/gvisor/gvisor/pull/18062). Until gVisor merges it, `install_runsc.sh`
 installs a runsc built with it on x86_64
-([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1); rebuild with
+([release](https://github.com/andylizf/open-daytona/releases/tag/runsc-20261123.0-62-devpts-isig1-cow1-recyc1); rebuild with
 `scripts/build_runsc_patched.sh`). With `--upstream`, and always on aarch64, the gap remains; from an exec,
 `tcflush(fd, TCIFLUSH)` on the pane's tty and then `kill -INT` its foreground process group works around it.
 
