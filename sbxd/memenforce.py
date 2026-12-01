@@ -28,9 +28,9 @@ No other victim is chosen until this one has left the process table (or is a zom
 falling, or the charge is back under the limit, as the kernel picks no new victim while one is still exiting. A
 SIGKILL lands only when the victim's current system call returns, so a process inside one large read() keeps filling
 memory for seconds after it is killed, and judging again on a timer would kill a bystander. For the same reason
-nothing is killed while the live processes' VmRSS together is under the limit and every one was read: the charge is
-then memory of a process that exited (an allocator that finished while its victim was being chosen), not yet
-released.
+nothing is killed while the live processes' VmRSS together is under the limit and every one is accounted for (read
+now, or idle and read before): the charge is then memory of a process that exited (an allocator that finished while
+its victim was being chosen), not yet released.
 
 Measured on a cluster node (16 cores, runsc release-20261123.0-62-devpts-isig1-cow1), 40 trials each of dd's 1.5 GiB
 read in a 1 GiB sandbox with a sleeping bystander: dd killed in 36, no other process ever killed, kill p50 6 ms and
@@ -308,7 +308,9 @@ class Sb:
             if best_score is None or score > best_score:
                 best, best_score = (pid, st, unread, held), score
         if not unknown:
-            return best
+            # every process accounted for (read now or idle and read before): if together they hold less than the
+            # limit, the charge past it is an exited process's memory not yet released, and nobody is the victim
+            return best if held + (REST_CHARGE or 0) > limit else None
         rest = max(0, charge - (REST_CHARGE or 0) - held)
         if best and rest >> 10 <= best[1]["rss_kb"]:
             return best  # no process never read can be larger than the largest one read
@@ -399,7 +401,7 @@ class Sb:
                     self.wait_released(limit, t0)
                     return
                 pid, st, unread, held = v
-                if held + (REST_CHARGE or 0) <= limit and not unread:
+                if held + (REST_CHARGE or 0) <= limit and not [p for p in unread if p not in self.known]:
                     # the processes left hold too little to be over the limit: the charge is memory of a process that
                     # exited meanwhile, not yet released (tmpfs, which no RSS shows, is left to the backstop)
                     LOG("oom_kill_none", id=self.id, used_mb=used >> 20, limit_mb=limit >> 20, held_mb=held >> 20,

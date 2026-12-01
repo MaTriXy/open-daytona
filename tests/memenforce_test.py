@@ -1,13 +1,13 @@
 """Unit test of the memory enforcer (sbxd/memenforce.py): the OOM kill's choice of victim, the backstop (parsing the
 `runsc ps` table, choosing the victim, and escalating to a whole-sandbox kill when `runsc ps` cannot name one or the
-sandbox stays past the hard line). runsc is a fake script here. For the OOM kill it is a simulated sandbox (SIM below)
-on a virtual clock, where a control call (ps, read, kill) costs 0.05 s and a `runsc exec` 3 s, as on a loaded or
-emulated host: an allocator that ends 1 s after the limit is crossed must still be the victim, and no second victim
-may be chosen while the first is still exiting, even when `runsc ps` or a status read answers late. A fast allocator
-(dd ending 0.6 s after half the limit) must be killed from a snapshot with one `runsc kill`, and processes whose
-status reads stall are judged by what the others hold and by `ps`'s CPU columns, never by a guess at a bystander. The whole-sandbox
-kill is run against stand-in processes whose command lines look like a sandbox's runsc-sandbox and runsc-gofer (Linux
-only: it reads /proc). Needs no sandbox, no runsc and no root.
+sandbox stays past the hard line). runsc is a fake script here. For the OOM kill it is a simulated sandbox (SIM
+below) on a virtual clock, where a control call (ps, read, kill) costs 0.05 s and a `runsc exec` 3 s, as on a loaded
+or emulated host: an allocator that ends 1 s after the limit is crossed must still be the victim, and no second
+victim may be chosen while the first is still exiting, even when `runsc ps` or a status read answers late. A fast
+allocator (dd ending 0.6 s after half the limit) must be killed from a snapshot with one `runsc kill`, and processes
+whose status reads stall are judged by what the others hold and by `ps`'s CPU columns, never by a guess at a
+bystander. The whole-sandbox kill is run against stand-in processes whose command lines look like a sandbox's
+runsc-sandbox and runsc-gofer (Linux only: it reads /proc). Needs no sandbox, no runsc and no root.
 usage: python3 tests/memenforce_test.py          Exit 0 only if every check passes.
 """
 import argparse, json, os, shutil, subprocess, sys, tempfile, time
@@ -422,6 +422,20 @@ json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
 s.used = 1050 << 20
 v = s.choose_victim(me.GB)
 check("stale_running_counts_as_unknown", v and v[0] == 18 and v[1]["state"] == "estimated", v and v[:2])
+
+# dd has exited, its memory still charged; the processes left are idle and known from before, their reads stalling
+# now: together they hold far less than the limit, so the sleeping bystander is not the victim
+procs = {1: ("sh", 4000, None, 0.1), 2: ("sleep", 2600, None, 0.1, LATE), 16: ("sleep", 4000, None, 0.1, LATE)}
+s, sim = simbox("exited-all-cached", procs)
+s.known = {2: {"rss_kb": 2600, "adj": 0, "comm": "sleep", "state": "S"},
+           16: {"rss_kb": 4000, "adj": 0, "comm": "sleep", "state": "S"}}
+S = sim()
+for k in ("2", "16"):
+    S["procs"][k]["stalled"] = True
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.used, s.busy = 1100 << 20, True
+s.oom_kill(1100 << 20, me.GB)
+check("exited_allocator_cached_bystanders_kept", sim()["kills"] == [], sim()["kills"])
 
 # a status read from before an exec (pid 20 was a shell, now dd) is not used for dd
 procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 20: ("dd", 1536 << 10, None, 0.1, LATE)}
