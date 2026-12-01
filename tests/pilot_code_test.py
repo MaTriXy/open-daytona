@@ -1,5 +1,5 @@
 """The pilot's pinned code copy holds every module the daemon starts: each sbxd/<name>.py that sbxd.py names must be in
-what slurm/pilot.sh and slurm/reload_daemon.sh copy to the job's code directory (a missing egressproxy.py once left
+what slurm/pilot.sh and slurm/reload_daemon.sh copy (cp or install) to the job's code directory (a missing egressproxy.py once left
 every egress-mode sandbox of a pilot without network). No Slurm needed.
 
 usage: python3 tests/pilot_code_test.py
@@ -13,7 +13,7 @@ fails = []
 for script in ("slurm/pilot.sh", "slurm/reload_daemon.sh"):
     copied = set()
     for line in open(os.path.join(ROOT, script)):
-        if not re.match(r"\s*cp\s", line):
+        if not re.match(r"\s*(cp|install)\s", line):
             continue
         for tok in line.split("#")[0].split():
             tok = tok.strip('"')
