@@ -439,6 +439,7 @@ class ImageCache:
                     meta = self._import(key)  # it may have appeared between the last look and the claim
                     if meta:
                         return key, meta, False
+                    self.prefetch_base(spec)
                     with self.sem:
                         self.gc()
                         meta = self._build(key, spec)
@@ -570,6 +571,30 @@ class ImageCache:
         os.rename(work, final)
         return meta
 
+    def prefetch_base(self, spec):
+        """A Dockerfile's FROM image, made present in this cache as an image of its own (from the shared cache when
+        it is there, so a node without internet access builds on it) before the build that needs it takes a build
+        slot; build_image then starts from a hard-link copy of it instead of pulling it again. A failure is left to
+        build_image, which pulls the base itself."""
+        if not spec.get("dockerfile"):
+            return
+        steps = builder.parse_dockerfile(spec["dockerfile"])
+        froms = [r for i, r in steps if i == "FROM"]
+        if len(froms) != 1 or steps[0][0] != "FROM" or "$" in froms[0]:
+            return
+        try:
+            self.get({"image": froms[0].split()[0]})
+        except ApiError as e:
+            LOG("base_prefetch_failed", image=froms[0][:200], error=str(e)[:300])
+
+    def cached_base(self, ref):
+        """-> (key, meta) of `ref` as an image in this cache, or (None, None)."""
+        key = image_key({"image": ref})
+        meta_p = os.path.join(self.root, key, "meta.json")
+        if not os.path.exists(meta_p):
+            return None, None
+        return key, self._touch(os.path.join(self.root, key), meta_p)
+
     def rootfs(self, key):
         return os.path.join(self.root, key, "rootfs")
 
@@ -674,7 +699,9 @@ def du(path):
 def rmtree(p):
     shutil.rmtree(p, ignore_errors=True)
     if os.path.exists(p):  # fakeroot-built trees can hold dirs without the write bit
-        subprocess.run(["chmod", "-R", "u+rwX", p], stderr=subprocess.DEVNULL)
+        # directories only: a built image's files can be hard links into a cached image (build_image), whose modes a
+        # chmod of the files would change too
+        subprocess.run(["find", p, "-type", "d", "-exec", "chmod", "u+rwx", "{}", "+"], stderr=subprocess.DEVNULL)
         shutil.rmtree(p, ignore_errors=True)
 
 
@@ -1499,7 +1526,7 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
     base = os.path.join(work, "base")
     benv, wd, args, user = {}, "/", {}, None
     ref = froms[0].split()[0]
-    r = builder.pull_image(ref, base, blog)
+    r = base_from_cache(ref, base, blog) or builder.pull_image(ref, base, blog)
     rec["steps"].append({"instr": "FROM", "rc": r["rc"], "secs": r["secs"], "uri": r.get("uri")})
     if r["rc"] != 0:
         rec["error"] = "FROM pull/extract failed: " + r["out"][-1500:]
@@ -1511,7 +1538,8 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
     user = cfg.get("User") or None
     owners = r["owners"]
     rec["owners_note"] = "from layer tars"
-    if not any(i in BUILD_STEPS for i, _ in steps):
+    host_copy = host_copy_only(steps)
+    if not any(i in BUILD_STEPS for i, _ in steps) or host_copy:
         for instr, rest in steps[1:]:  # ENV / ARG / WORKDIR / USER only
             if instr == "ARG":
                 k, _, v = rest.partition("=")
@@ -1525,12 +1553,17 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
                 os.makedirs(builder.inroot(base, wd), exist_ok=True)
             elif instr == "USER":
                 user = rest
+            elif instr == "COPY":
+                err = copy_on_host(base, ctx, rest, wd, dict(builder.image_env(base), **dict(args, **benv)), owners)
+                if err:
+                    rec["error"] = err
+                    return rec
         os.rename(base, rootfs)
         if builder.ENV_OUTSIDE:
             os.rename(builder.env_dir(base), builder.env_dir(rootfs))
         _write_env(rootfs, benv)
-        rec.update(ok=True, env=benv, workdir=wd, user=user, owners=owners, path="pull-only",
-                   owners_file_bytes=_owned_bytes(rootfs, owners))
+        rec.update(ok=True, env=benv, workdir=wd, user=user, owners=owners,
+                   path="host-copy" if host_copy else "pull-only", owners_file_bytes=_owned_bytes(rootfs, owners))
         return rec
 
     stage = os.path.join(work, "stage")
@@ -1757,9 +1790,106 @@ def build_image(work, rootfs, dockerfile, ctx, blog, cache_dir):
     return rec
 
 
+def base_from_cache(ref, base, blog):
+    """FROM `ref` as a hard-link copy of that image in this node's cache (ImageCache.prefetch_base put it there),
+    with the owners and config recorded when it was pulled; None when it is not cached, and the caller pulls it.
+    Hard links are safe: sandboxes and build sandboxes write to an overlay above the rootfs, the host-side COPY below
+    replaces files rather than writing into them, and _write_env unlinks before it writes."""
+    images = getattr(SRV, "images", None)
+    if images is None:
+        return None
+    key, meta = images.cached_base(ref)
+    if key is None:
+        return None
+    t0 = now()
+    src = images.rootfs(key)
+    r = builder.run(["cp", "-al", src, base], timeout=3600)
+    if r["rc"] == 0 and builder.ENV_OUTSIDE:
+        r = builder.run(["cp", "-a", builder.env_dir(src), builder.env_dir(base)], timeout=600)
+    with open(blog, "ab") as f:
+        f.write(("\n### FROM %s: cached image %s, hard-link copy rc=%s\n" % (ref, key, r["rc"])).encode())
+    if r["rc"] != 0:
+        rmtree(base)
+        return None
+    owners = {p: (u, g, md) for u, g, md, p in images.owners(key)}
+    return {"rc": 0, "secs": round(now() - t0, 2), "uri": "cache:" + key, "out": "", "owners": owners,
+            "config": meta.get("image_config") or {}}
+
+
+def host_copy_only(steps):
+    """True for a Dockerfile whose steps after FROM are ENV, ARG, WORKDIR, USER and plain COPY of build-context files
+    (no RUN, ADD, --from, --chown, --chmod or heredoc): build_image applies those on the host, with no build sandbox
+    and no export of the whole image, which for a multi-GB base (a separate verifier: FROM the evaluation image, COPY
+    tests/) takes most of the build."""
+    has_copy = False
+    for instr, rest in steps[1:]:
+        if instr == "COPY":
+            if rest.lstrip().startswith("--") or "<<" in rest:
+                return False
+            has_copy = True
+        elif instr not in ("ENV", "ARG", "WORKDIR", "USER"):
+            return False
+    return has_copy
+
+
+def copy_on_host(base, ctx, rest, wd, env, owners):
+    """One plain COPY into the rootfs `base`, as the build sandbox would do it: sources from the context (globs),
+    the destination resolved inside the image (symlinked directories followed), files root:root (their owner records
+    dropped), directories that already exist in the image keep their modes. -> error text or None."""
+    toks = builder.shlex.split(rest)
+    srcs, dst = toks[:-1], builder.sub_vars(toks[-1], env)
+    dst_abs = dst if dst.startswith("/") else os.path.join(wd, dst)
+    expanded = []
+    for x in srcs:
+        g = sorted(builder.glob.glob(os.path.join(ctx, x)))
+        if not g:
+            return "COPY source missing from build context: " + x
+        expanded.extend(g)
+    host_dst = builder.inroot(base, dst_abs)
+    dst_is_dir = dst.endswith("/") or len(expanded) > 1 or os.path.isdir(host_dst)
+    stage = base + ".stage"
+    rmtree(stage)
+    for x in expanded:
+        builder.copy_into(x, os.path.join(stage, "c"), dst_is_dir)
+    top = os.path.join(stage, "c")
+    pairs = [(top, host_dst)] if not dst_is_dir else [(os.path.join(top, n), os.path.join(host_dst, n))
+                                                      for n in sorted(os.listdir(top))]
+    if dst_is_dir and not os.path.isdir(host_dst):
+        os.makedirs(host_dst, mode=0o755)
+    os.makedirs(os.path.dirname(host_dst.rstrip("/")) or "/", exist_ok=True)
+    for s_top, d_top in pairs:
+        items = [(s_top, d_top)]
+        if os.path.isdir(s_top) and not os.path.islink(s_top):
+            for dirpath, dirnames, filenames in os.walk(s_top):  # top-down: a directory before what it holds
+                dirnames.sort()
+                for n in sorted(dirnames) + sorted(filenames):
+                    sp = os.path.join(dirpath, n)
+                    items.append((sp, os.path.join(d_top, os.path.relpath(sp, s_top))))
+        for sp, dp in items:
+            if os.path.isdir(sp) and not os.path.islink(sp):
+                if not os.path.isdir(dp) or os.path.islink(dp):  # an existing directory keeps its mode
+                    if os.path.lexists(dp):
+                        os.unlink(dp)
+                    os.makedirs(dp)
+                    os.chmod(dp, os.stat(sp).st_mode & 0o7777)
+            else:
+                if os.path.isdir(dp) and not os.path.islink(dp):
+                    rmtree(dp)
+                elif os.path.lexists(dp):
+                    os.unlink(dp)  # a new file, never a write into one that may be a hard link of a cached image
+                shutil.copy2(sp, dp, follow_symlinks=False)
+            owners.pop("/" + os.path.relpath(dp, base), None)
+    rmtree(stage)
+    return None
+
+
 def _write_env(rootfs, benv):
     envd = builder.env_dir(rootfs)
     os.makedirs(envd, exist_ok=True)
+    try:  # a hard link of a cached image's file when the base came from the cache (base_from_cache)
+        os.unlink(os.path.join(envd, "91-dockerfile-replay.sh"))
+    except OSError:
+        pass
     with open(os.path.join(envd, "91-dockerfile-replay.sh"), "w") as f:
         for k, v in benv.items():
             f.write("export %s=%s\n" % (k, builder.shlex.quote(v)))
