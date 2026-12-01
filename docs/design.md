@@ -91,7 +91,10 @@ node's `/v1/health` and computes the same keys.
    digest go to a mirror first (`SBX_REGISTRY_MIRROR`, default `mirror.gcr.io`), because a cluster's nodes usually
    share one NAT address and Docker Hub allows 100 anonymous pulls per hour per address.
    `--registry-mirror-first` sends tag references to the mirror first too; `--dockerhub-auth-file` (`user:token`)
-   makes Docker Hub pulls count against that account instead of the shared anonymous quota.
+   makes Docker Hub pulls count against that account instead of the shared anonymous quota. A pull that fails on
+   the network (a reset or broken connection, a timeout, a stream cut short, a 429 or 5xx) starts again from the same
+   source after 5 s and again after 20 s before the next source is tried; a 404, a digest mismatch or a full disk
+   moves on at once.
 2. RUN, COPY and ADD run in a gVisor build sandbox on that base, as Docker runs them: real root inside, so
    `useradd`, `chown` and setuid work; RUN as `/bin/sh -c` with the ENV/ARG values, WORKDIR and USER. The result is
    exported as a numeric-owner tar by a static busybox bound in at `/.sbx-tools`. A Dockerfile whose steps are only
@@ -102,7 +105,7 @@ node's `/v1/health` and computes the same keys.
    base are safe because sandboxes write to an overlay, and the builder replaces files rather than writing into
    them.
 3. Builds run on their own slice of the node's cores (the last eighth, at least 4), up to 12 at a time.
-4. A build failure is cached for 10 minutes and returned as HTTP 422.
+4. A build failure, retries included, is cached for 10 minutes and returned as HTTP 422.
 5. The build sandbox has `--build-cpu` cores (4), `--build-mem-gb` of memory (8, held like a sandbox's limit) and
    `--build-disk-gb` of disk (200); a build whose steps run past `--build-timeout` (3600 s) fails.
 

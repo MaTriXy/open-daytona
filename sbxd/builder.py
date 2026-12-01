@@ -4,8 +4,8 @@ digest from a mirror first: see pull_uris), and the Dockerfile helpers (parse_do
 staging, inroot path resolution inside a rootfs). Image ENV is kept in Apptainer's env-file layout under
 /.singularity.d/env, or beside the rootfs with ENV_OUTSIDE (env_dir). Python 3.9+, standard library only.
 """
-import base64, glob, hashlib, json, os, platform, re, shlex, shutil, signal, subprocess, time, urllib.request, \
-    urllib.error
+import base64, errno, glob, hashlib, http.client, json, os, platform, re, shlex, shutil, signal, subprocess, tarfile, \
+    time, urllib.request, urllib.error
 
 TAIL = 4000
 # the image platform pulled from a multi-arch index: the host's own (SBX_IMAGE_ARCH overrides)
@@ -351,57 +351,90 @@ def _remove(p):
         os.unlink(p)
 
 
+# A pull that fails on the network (a reset or broken connection, a timeout, a truncated stream, a 429 or 5xx) is
+# tried again from scratch after each of these pauses, from the same source, before the next source is tried: a large
+# image's layers stream for minutes, and one dropped connection used to fail the build, which sbxd then keeps failing
+# for 10 minutes (sbxd.build_image). A 404, a digest mismatch, an unsupported layer or a full disk fails at once.
+PULL_RETRY_SECS = (5, 20)
+
+
+def transient(e):
+    """Whether a pull error is worth retrying (see PULL_RETRY_SECS)."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in (408, 425, 429, 500, 502, 503, 504)
+    if isinstance(e, OSError):  # URLError, ConnectionError (BrokenPipeError, ConnectionResetError), TimeoutError, SSLError
+        return e.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EROFS)
+    return isinstance(e, (http.client.HTTPException, EOFError, tarfile.ReadError))  # cut off mid-response or mid-layer
+
+
 def pull_image(ref, dest, blog):
-    """Pull `ref` (docker://-style reference) into the directory `dest`, from each source of pull_uris in turn.
+    """Pull `ref` (docker://-style reference) into the directory `dest`, from each source of pull_uris in turn, each
+    tried again after a network failure (PULL_RETRY_SECS).
     -> {"rc", "secs", "uri", "out", "config" (OCI config object), "owners" {path: (uid, gid, mode)} for entries not
     owned by root:root or carrying setuid/setgid/sticky bits (a chown replay clears those, so the mode is restored)}.
     The image's ENV goes to env_dir(dest)/10-docker2singularity.sh, which image_env reads."""
     t0 = time.time()
     err = ""
     for uri in pull_uris(ref):
-        ref2 = uri[len("docker://"):]
-        registry, repo, ref_part = _split_ref(ref2)
-        with open(blog, "ab") as f:
-            f.write(("\n### pull %s\n" % uri).encode())
-        try:
-            open_url = _registry_session(registry, repo)
-            man = json.loads(open_url("https://%s/v2/%s/manifests/%s" % (registry, repo, ref_part)).read())
-            if "manifests" in man:
-                pick = [x for x in man["manifests"] if x.get("platform", {}).get("os") == "linux"
-                        and x.get("platform", {}).get("architecture") == ARCH] or man["manifests"]
-                man = json.loads(open_url("https://%s/v2/%s/manifests/%s" % (registry, repo, pick[0]["digest"])).read())
-            cfg = json.loads(open_url("https://%s/v2/%s/blobs/%s" % (registry, repo, man["config"]["digest"])).read())
-            if os.path.exists(dest):
-                _remove(dest)
-            os.makedirs(dest)
-            os.chmod(dest, 0o755)
-            owners, dirs = {}, {}
-            for layer in man["layers"]:
-                if "zstd" in layer.get("mediaType", ""):
-                    raise ValueError("zstd layers are not supported")
-                resp = open_url("https://%s/v2/%s/blobs/%s" % (registry, repo, layer["digest"]), timeout=600)
-                hf = _Hashing(resp)
-                _extract_layer(hf, dest, owners, dirs)
-                while hf.read(1 << 20):  # the rest of the stream (tar padding) so the digest covers the whole blob
-                    pass
-                if "sha256:" + hf.h.hexdigest() != layer["digest"]:
-                    raise ValueError("layer %s digest mismatch" % layer["digest"][:19])
-            for d, (mode, mtime) in sorted(dirs.items(), key=lambda x: -x[0].count("/")):
-                if os.path.isdir(d):
-                    os.chmod(d, mode)
-                    os.utime(d, (mtime, mtime))
-            envd = env_dir(dest)
-            os.makedirs(envd, exist_ok=True)
-            with open(os.path.join(envd, "10-docker2singularity.sh"), "w") as f:
-                for kv in (cfg.get("config") or {}).get("Env") or []:
-                    k, _, v = kv.partition("=")
-                    f.write("export %s=%s\n" % (k, shlex.quote(v)))
-            with open(blog, "ab") as f:
-                f.write(("pulled %d layers, %d non-root entries\n" % (len(man["layers"]), len(owners))).encode())
-            return {"rc": 0, "secs": round(time.time() - t0, 2), "uri": uri, "out": "",
-                    "config": cfg.get("config") or {}, "owners": {k: v for k, v in owners.items() if k != "/"}}
-        except Exception as e:
+        for pause in PULL_RETRY_SECS + (None,):
+            r = _pull_from(uri, dest, blog)
+            if r["rc"] == 0:
+                r["secs"] = round(time.time() - t0, 2)
+                return r
+            e = r["error"]
             err += "%s: %r\n" % (uri, e)
+            if pause is None or not transient(e):
+                break
             with open(blog, "ab") as f:
-                f.write(("pull failed: %r\n" % e).encode())
+                f.write(("retrying in %d s\n" % pause).encode())
+            time.sleep(pause)
     return {"rc": 1, "secs": round(time.time() - t0, 2), "uri": None, "out": err[-1500:], "config": {}, "owners": {}}
+
+
+def _pull_from(uri, dest, blog):
+    """One attempt at pulling `uri` into `dest`: pull_image's result with rc 0, or {"rc": 1, "error": the exception}."""
+    ref2 = uri[len("docker://"):]
+    registry, repo, ref_part = _split_ref(ref2)
+    with open(blog, "ab") as f:
+        f.write(("\n### pull %s\n" % uri).encode())
+    try:
+        open_url = _registry_session(registry, repo)
+        man = json.loads(open_url("https://%s/v2/%s/manifests/%s" % (registry, repo, ref_part)).read())
+        if "manifests" in man:
+            pick = [x for x in man["manifests"] if x.get("platform", {}).get("os") == "linux"
+                    and x.get("platform", {}).get("architecture") == ARCH] or man["manifests"]
+            man = json.loads(open_url("https://%s/v2/%s/manifests/%s" % (registry, repo, pick[0]["digest"])).read())
+        cfg = json.loads(open_url("https://%s/v2/%s/blobs/%s" % (registry, repo, man["config"]["digest"])).read())
+        if os.path.exists(dest):
+            _remove(dest)
+        os.makedirs(dest)
+        os.chmod(dest, 0o755)
+        owners, dirs = {}, {}
+        for layer in man["layers"]:
+            if "zstd" in layer.get("mediaType", ""):
+                raise ValueError("zstd layers are not supported")
+            resp = open_url("https://%s/v2/%s/blobs/%s" % (registry, repo, layer["digest"]), timeout=600)
+            hf = _Hashing(resp)
+            _extract_layer(hf, dest, owners, dirs)
+            while hf.read(1 << 20):  # the rest of the stream (tar padding) so the digest covers the whole blob
+                pass
+            if "sha256:" + hf.h.hexdigest() != layer["digest"]:
+                raise ValueError("layer %s digest mismatch" % layer["digest"][:19])
+        for d, (mode, mtime) in sorted(dirs.items(), key=lambda x: -x[0].count("/")):
+            if os.path.isdir(d):
+                os.chmod(d, mode)
+                os.utime(d, (mtime, mtime))
+        envd = env_dir(dest)
+        os.makedirs(envd, exist_ok=True)
+        with open(os.path.join(envd, "10-docker2singularity.sh"), "w") as f:
+            for kv in (cfg.get("config") or {}).get("Env") or []:
+                k, _, v = kv.partition("=")
+                f.write("export %s=%s\n" % (k, shlex.quote(v)))
+        with open(blog, "ab") as f:
+            f.write(("pulled %d layers, %d non-root entries\n" % (len(man["layers"]), len(owners))).encode())
+        return {"rc": 0, "uri": uri, "out": "",
+                "config": cfg.get("config") or {}, "owners": {k: v for k, v in owners.items() if k != "/"}}
+    except Exception as e:
+        with open(blog, "ab") as f:
+            f.write(("pull failed: %r\n" % e).encode())
+        return {"rc": 1, "error": e}
