@@ -2172,6 +2172,8 @@ class Server:
         self.charged_total = 0
         self.stats_path = os.path.join(a.job_dir, "sandbox-stats.jsonl")
         self.spec_template = self._spec_template()
+        self.platform_resolved, self.platform_fallback = resolve_platform(
+            self.runsc, a.platform, os.path.join(a.job_dir, "platform-probe"), a.net_mode == "host")
         self.counters = collections.Counter()
         self.warming = None    # prebuild progress while it runs: creates are refused (503) until it is done
         self.prebuilt = None
@@ -2203,7 +2205,8 @@ class Server:
                 "gpus": len(self.gpu_devices), "gpus_free": len(self.gpu_free), "gpu_type": self.gpu_type,
                 "max_sandboxes": self.a.max_sandboxes, "loadavg": open("/proc/loadavg").read().split()[:3],
                 "warming": {k: v for k, v in self.warming.items() if k != "t0"} if self.warming else None,
-                "prebuilt": self.prebuilt, "draining": self.draining, "platform": self.a.platform}
+                "prebuilt": self.prebuilt, "draining": self.draining, "platform": self.a.platform,
+                "platform_resolved": self.platform_resolved, "platform_fallback": self.platform_fallback}
 
     def pick_cpus(self, n, pool=None):
         pool = pool or self.cpus
@@ -2837,6 +2840,34 @@ def check_platform(platform, kvm_dev="/dev/kvm"):
         raise SystemExit("--platform kvm: %s is missing or not read-write for this user (use systrap or auto)" % kvm_dev)
 
 
+# runsc's own record of what --platform=auto picked (runsc/autoplatform), e.g. `--platform=auto chose "systrap" with
+# device "" (in VM: false, NVIDIA GPU: false, skipped: [kvm: open /dev/kvm: no such file or directory])`
+AUTO_CHOSE_RE = re.compile(r'--platform=auto chose "([^"]+)" with device "[^"]*" \((.*)\)\s*$', re.M)
+
+
+def resolve_platform(runsc, platform, root, rootless=False):
+    """(platform the daemon's CPU sandboxes run on, why auto fell back from kvm or ""). For systrap and kvm that is the
+    flag itself. For auto it is runsc's own choice: gVisor resolves auto in every runsc call by the same rules (kvm
+    unless the host is a VM or /dev/kvm does not open read-write for this user, else systrap), so one `runsc list` run
+    here, as the daemon's user and in its namespace, logs the choice every sandbox's runsc makes. (None, reason) when
+    runsc does not say: a runsc without auto, or one whose log line changed."""
+    if platform != "auto":
+        return platform, ""
+    os.makedirs(root, exist_ok=True)
+    try:
+        r = subprocess.run([runsc] + (["--rootless"] if rootless else []) +
+                           ["--alsologtostderr", "--platform=auto", "--root=" + root, "list"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        out, rc = r.stdout.decode("utf-8", "replace"), r.returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, "runsc --platform=auto list failed: %s" % e
+    m = AUTO_CHOSE_RE.search(out)
+    if not m:
+        return None, "runsc did not report its --platform=auto choice (rc %s): %s" % (rc, out.strip()[-300:])
+    skipped = re.search(r"skipped: \[(.*)\]$", m.group(2))
+    return m.group(1), skipped.group(1) if skipped else ""
+
+
 def main():
     global SRV, LOG, IMAGE_KEY_EXTRA
     ap = argparse.ArgumentParser()
@@ -2930,7 +2961,9 @@ def main():
                     help="gVisor platform of the sandboxes: systrap (any Linux host); kvm (needs /dev/kvm read-write: "
                          "system calls and mmap churn far cheaper, first touches of new memory and file reads "
                          "dearer; docs/design.md, \"Platform\"; GPU sandboxes stay on systrap); auto (gVisor's choice: "
-                         "kvm where /dev/kvm works and the host is not a VM, else systrap). A stopped sandbox restores "
+                         "kvm where /dev/kvm works and the host is not a VM, else systrap; /v1/health and the "
+                         "start log report its pick as platform_resolved and why it fell back as platform_fallback). "
+                         "A stopped sandbox restores "
                          "under the daemon's current platform: whether a checkpoint taken on another one restores "
                          "is untested, so change it only on a node without stopped sandboxes")
     a = ap.parse_args()
@@ -2965,7 +2998,8 @@ def main():
     SRV = Server(a)
     LOG("start", node=SRV.node, job=SRV.job, port=a.port, mem_gb=a.mem_gb, reserve_gb=a.reserve_gb,
         cpus=len(SRV.cpus), cgroup=SRV.cg, gpus=len(SRV.gpu_devices), gpu_type=SRV.gpu_type,
-        gpu_libs=len(SRV.gpu_libs))
+        gpu_libs=len(SRV.gpu_libs), platform=a.platform, platform_resolved=SRV.platform_resolved,
+        platform_fallback=SRV.platform_fallback)
     SRV.adopt()
     SRV.images.release_own_claims()
     SRV.images.publish_inuse()

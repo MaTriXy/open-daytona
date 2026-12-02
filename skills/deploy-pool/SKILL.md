@@ -96,7 +96,9 @@ gateway under another address. Keep the gateway on a network you trust: the toke
 curl -s -H "Authorization: Bearer $(cat ~/.config/open-daytona/token)" http://<address>:8790/v1/health
 ```
 
-lists every pilot as a live node, and `admission.capacity` is about the pilots' cores divided by 0.8.
+lists every pilot as a live node, and `admission.capacity` is about the pilots' cores divided by 0.8. With
+`--platform auto` in `SBX_DAEMON_ARGS`, each node's `platform_resolved` says whether its CPU sandboxes got kvm or fell back
+to systrap, and `platform_fallback` says why.
 
 ### 6. Run one sandbox through it
 

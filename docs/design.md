@@ -300,8 +300,15 @@ the wider set and every thread of its runsc processes is then narrowed with `sch
 `--platform` picks gVisor's platform for every sandbox of a daemon: `systrap` (the default; any Linux host), `kvm`
 (the daemon's user needs `/dev/kvm` read-write; the daemon refuses to start without it) or `auto` (gVisor's own
 choice: kvm where `/dev/kvm` works and the host is not a VM, else systrap). GPU sandboxes stay on systrap, which is
-what gVisor's GPU guide supports; `auto` does the same by itself. Both platforms keep the rootless model and gVisor's
-isolation; they differ in how the application's system calls and page faults reach the sentry. Measured with the
+what gVisor's GPU guide supports; `auto` does the same by itself. Under `auto` the choice is runsc's, made again in
+every runsc call, and a node without a usable `/dev/kvm` falls back to systrap without an error; so the daemon asks the
+same runsc at start (`runsc --platform=auto list`, as its own user and in its own namespace, which logs runsc's
+choice) and reports it in `/v1/health` and its `start` log line. There `platform` is the flag and `platform_resolved`
+the platform its CPU sandboxes run on: the flag itself for systrap and kvm, runsc's choice for auto.
+`platform_fallback` says why auto did not pick kvm, in runsc's words (`kvm: open /dev/kvm: no such file or
+directory`, `kvm: inside a VM`), and is empty when it did; if runsc did not say (a runsc without auto, or a changed log
+line), `platform_resolved` is null and `platform_fallback` holds runsc's output. Both platforms keep the rootless model
+and gVisor's isolation; they differ in how the application's system calls and page faults reach the sentry. Measured with the
 same sandbox spec and binaries, the first five rows on Xeon Gold 5320 nodes (the two read rows with the default runsc,
 which reads image files through its own mapping: [File reads](#file-reads)), the next three on a Xeon Gold 5220R
 node:
