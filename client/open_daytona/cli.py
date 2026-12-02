@@ -315,7 +315,9 @@ def cmd_up(a):
     os.makedirs(state, mode=0o700, exist_ok=True)
     runsc = bundled_runsc()
     if runsc:
-        print("runsc bundled with the package: %s" % runsc, file=sys.stderr)
+        ver = subprocess.run([runsc, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
+        print("runsc bundled with the package: %s (%s)" % (runsc, (ver.splitlines() or ["no version"])[0]),
+              file=sys.stderr)
     else:
         runsc = install_runsc(state)
     if gpus != "none":
