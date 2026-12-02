@@ -5,16 +5,19 @@
     open-daytona status
     open-daytona down
 
-`up` installs runsc on its first run (the pinned patched release, checked by sha256; sbxd/install_runsc.sh), writes a
-token (mode 600), checks the machine, starts the daemon and the gateway in the background and waits for the gateway to
-see the daemon. Everything lives in the state directory (default ~/.local/share/open-daytona): bin/ (runsc, busybox),
-token, pool.json (ports and pids), logs/, job/ (sandboxes), images/, contexts/. The daemon listens on the gateway's port
-plus one. The server code is the repository's sbxd/ and gateway/, shipped in this package under _server/.
+`up` uses the runsc and busybox bundled in this package (_bin/, in the Linux x86_64 wheel; scripts/build_wheels.sh),
+else installs them into the state directory on its first run (the pinned patched release, checked by sha256;
+sbxd/install_runsc.sh); then it writes a token (mode 600), checks the machine, starts the daemon and the gateway in the
+background and waits for the gateway to see the daemon. Everything else lives in the state directory (default
+~/.local/share/open-daytona): bin/ (runsc and busybox when not bundled), token, pool.json (ports and pids), logs/, job/
+(sandboxes), images/, contexts/. The daemon listens on the gateway's port plus one. The server code is the
+repository's sbxd/ and gateway/, shipped in this package under _server/.
 Python 3.10+, standard library only.
 """
 import argparse, json, os, platform, re, signal, secrets, shutil, subprocess, sys, time, urllib.request
 
 SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_server")
+BUNDLED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bin")  # only in the Linux x86_64 wheel
 DEFAULT_STATE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "open-daytona")
 GB = 1 << 30
 
@@ -235,9 +238,8 @@ def health(port, token, timeout=5):
 def check_machine():
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise Fail("open-daytona runs on Linux x86_64 (this is %s %s)" % (platform.system(), platform.machine()))
-    for tool in ("curl", "sha256sum", "tar", "unshare"):
-        if not shutil.which(tool):
-            raise Fail("%s is missing (needed to install runsc and to start sandboxes)" % tool)
+    if not shutil.which("unshare"):
+        raise Fail("unshare is missing (needed to start sandboxes)")
     r = subprocess.run(["unshare", "-Ur", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if r.returncode != 0:
         raise Fail("unprivileged user namespaces are off here (`unshare -Ur true` failed: %s); gVisor needs them "
@@ -262,14 +264,37 @@ def check_driver(runsc):
     return drv[0]
 
 
+def bundled_runsc(bundled=None):
+    """The runsc bundled in this package (with gvisor-bin/ and tools/busybox beside it, where sbxd looks for them),
+    made executable if an installer dropped the mode bits; None when this install has none."""
+    bundled = BUNDLED if bundled is None else bundled
+    runsc = os.path.join(bundled, "runsc")
+    if not (os.path.exists(runsc) and os.path.exists(os.path.join(bundled, "tools", "busybox"))):
+        return None
+    gbin = os.path.join(bundled, "gvisor-bin")
+    for f in [runsc, os.path.join(bundled, "tools", "busybox")] + [os.path.join(gbin, n) for n in os.listdir(gbin)]:
+        if not os.access(f, os.X_OK):
+            try:
+                os.chmod(f, 0o755)
+            except OSError as e:
+                raise Fail("the bundled %s is not executable and cannot be made so (%s)" % (f, e))
+    return runsc
+
+
 def install_runsc(state):
+    """<state>/bin/runsc, installed by sbxd/install_runsc.sh on the first run (no runsc bundled in this install)."""
     bindir = os.path.join(state, "bin")
-    if os.path.exists(os.path.join(bindir, "runsc")) and os.path.exists(os.path.join(bindir, "tools", "busybox")):
-        return
+    runsc = os.path.join(bindir, "runsc")
+    if os.path.exists(runsc) and os.path.exists(os.path.join(bindir, "tools", "busybox")):
+        return runsc
+    for tool in ("curl", "sha256sum", "tar"):
+        if not shutil.which(tool):
+            raise Fail("%s is missing (needed to install runsc)" % tool)
     print("installing runsc into %s (first run)" % bindir, file=sys.stderr)
     r = subprocess.run(["bash", os.path.join(SERVER, "sbxd", "install_runsc.sh"), state], stdout=sys.stderr)
     if r.returncode != 0:
         raise Fail("installing runsc failed (exit %d)" % r.returncode)
+    return runsc
 
 
 # ---- commands ------------------------------------------------------------------------------------------------------
@@ -288,8 +313,11 @@ def cmd_up(a):
                                      if a.mem_gb == "auto" else 0)
     gpus = resolve_gpus(a.gpus, openable_gpus())
     os.makedirs(state, mode=0o700, exist_ok=True)
-    install_runsc(state)
-    runsc = os.path.join(state, "bin", "runsc")
+    runsc = bundled_runsc()
+    if runsc:
+        print("runsc bundled with the package: %s" % runsc, file=sys.stderr)
+    else:
+        runsc = install_runsc(state)
     if gpus != "none":
         print("GPUs %s, NVIDIA driver %s" % (gpus, check_driver(runsc)), file=sys.stderr)
     token_file = os.path.join(state, "token")

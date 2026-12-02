@@ -24,15 +24,19 @@ open-daytona down
 What `open-daytona up` does, in order:
 
 1. If a pool from the same state directory runs, prints its export lines and stops there.
-2. Checks for Linux x86_64, `curl`, `sha256sum`, `tar` and `unshare`, and that `unshare -Ur true` works.
+2. Checks for Linux x86_64 and `unshare`, and that `unshare -Ur true` works.
 3. Works out the memory and the GPUs. `--mem-gb auto` (the default) is the smallest of the process's cgroup limit,
    `SLURM_MEM_PER_NODE` and the machine's RAM, less 10% (at least 2 GB); the daemon holds back 5% of that (1 to 8 GB)
    for itself. `--gpus auto` takes the `/dev/nvidia<N>` it can open, narrowed to those `CUDA_VISIBLE_DEVICES` (else
    `SLURM_STEP_GPUS` or `SLURM_JOB_GPUS`) names, mapped through nvidia-smi's index and UUID; `--gpus N` takes the
    first N of those, `--gpus none` none.
-4. On the first run, installs runsc into `<state>/bin` with `sbxd/install_runsc.sh` (the pinned patched release,
-   checked by sha256, and a static busybox). On a node without internet, copy `<state>/bin` from a machine where `up`
-   ran.
+4. Uses the runsc (the pinned patched release, with its `gvisor-bin/` helpers) and the static busybox bundled in the
+   package, under `open_daytona/_bin/`: on Linux x86_64 pip installs the wheel that carries them
+   (`py3-none-manylinux2014_x86_64`), so `up` downloads nothing and starts on a node without internet once the package is installed
+   (images then come from `--shared-cache`). Without them (the `py3-none-any` wheel or the sdist), it installs runsc and busybox into `<state>/bin`
+   on the first run with `sbxd/install_runsc.sh` (checked by sha256; needs `curl`, `sha256sum` and `tar`).
+   `scripts/build_wheels.sh` builds both wheels; `NOTICE` lists the bundled programs, their licenses and where
+   busybox's source is (in the wheel, `_bin/source/`).
 5. With GPUs, checks that the host driver is one `runsc nvproxy list-supported-drivers` lists.
 6. Creates the token, `<state>/token` (mode 600), unless it exists.
 7. Starts sbxd on 127.0.0.1:`port+1` and the gateway on 127.0.0.1:`port` (default 8790), in the background, with

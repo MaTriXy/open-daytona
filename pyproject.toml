@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-daytona"
-version = "0.2.0"
+version = "0.3.0"
 description = "open-daytona, a self-hosted Daytona-compatible sandbox pool (rootless gVisor, GPUs included): a one-command local pool, the pool client, the Daytona SDK build-context patch and a Harbor environment"
 readme = "client/README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 dependencies = []
 
@@ -30,5 +30,8 @@ open-daytona = "open_daytona.cli:main"
 package-dir = {"" = "client", "open_daytona._server.sbxd" = "sbxd", "open_daytona._server.gateway" = "gateway"}
 packages = ["open_daytona", "open_daytona._server.sbxd", "open_daytona._server.gateway"]
 
+# open_daytona/_bin/ (runsc, gvisor-bin/, tools/busybox, licenses/, source/) exists only in the build tree of the
+# Linux x86_64 wheel, which scripts/build_wheels.sh assembles; the py3-none-any wheel and the sdist are built without it.
 [tool.setuptools.package-data]
+"open_daytona" = ["_bin/*", "_bin/**/*"]
 "open_daytona._server.sbxd" = ["install_runsc.sh"]

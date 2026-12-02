@@ -1,0 +1,49 @@
+open-daytona
+Copyright the open-daytona authors. Licensed under the Apache License, Version 2.0 (LICENSE).
+
+Third-party software
+====================
+
+The Linux x86_64 wheel on PyPI (open_daytona-<version>-py3-none-manylinux2014_x86_64.whl) bundles the programs below
+under open_daytona/_bin/. The other wheel (py3-none-any) and the sdist bundle none of them; on those, `open-daytona up`
+downloads the same gVisor build and a busybox with sbxd/install_runsc.sh. scripts/build_wheels.sh assembles the
+bundle: it downloads each input, checks it against the sha256 or sha512 pinned in the script, and builds busybox from
+source.
+
+gVisor (runsc), Apache License 2.0
+----------------------------------
+Files: _bin/runsc, _bin/gvisor-bin/*. License text: _bin/licenses/gvisor-LICENSE.
+Upstream: https://github.com/google/gvisor, commit 2b28ba4fface1d0ee0136c84da507d93c91e41e1 on its `go` branch
+("Merge release-20261123.0-62-gd6f0d4762").
+Modified by the open-daytona authors with four patches, which are in this repository's patches/ directory and in the
+wheel under _bin/source/gvisor-patches/:
+  devpts-isig-pending-line.patch      (proposed upstream as https://github.com/gvisor/gvisor/pull/18062)
+  cow-break-page-granular.patch
+  recycle-small-waste.patch
+  read-through-host-mapping.patch
+runsc and its Go sidecars (gvisor_sentry, runsc-netgofer, runsc-metric-server, checkpointgofer) are built from that
+commit with the patches applied by scripts/build_runsc_patched.sh; the C sidecars (gvisor-proc-umounter,
+gvisor-sentry-prewarmer, runsc-fd-parking) are taken unchanged from gVisor's release 20261123.0. The binaries are the
+release asset runsc-20261123.0-62-devpts-isig1-cow1-recyc1-mapr1 of https://github.com/andylizf/open-daytona,
+tarball sha256 482a48361b63be52e5842700a8c293ae145af08e19dfa2db4dcec1b2ffb1bcad. The Go binaries also contain the Go
+standard library and the Go modules listed in gVisor's go.mod at that commit, each under its own license.
+
+BusyBox 1.35.0, GNU General Public License version 2
+----------------------------------------------------
+File: _bin/tools/busybox (a static x86_64 binary that the daemon runs inside sandboxes to copy files and write tar
+streams during image builds). License text: _bin/licenses/busybox-LICENSE.
+Corresponding source, in the wheel itself:
+  _bin/source/busybox-1.35.0.tar.bz2   the unmodified release tarball from https://busybox.net/downloads/,
+                                       sha256 faeeb244c35a348a334f4a59e44626ee870fb07b6884d68c10ae8bc19f83a694
+  _bin/source/busybox-1.35.0.config    the build configuration (`make defconfig` with CONFIG_STATIC=y)
+  _bin/source/build_wheels.sh          the script that built it (function build_busybox)
+It was built with the musl.cc x86_64-linux-musl-cross toolchain (GCC 11.2.1, musl 1.2.2-git-50-gb76f37fd; tarball
+sha512 52abd1a56e670952116e35d1a62e048a9b6160471d988e16fa0e1611923dd108a581d2e00874af5eb04e4968b1ba32e0eb449a1f15c3e4d5240ebe09caf5a9f3),
+and the build is reproducible: the script checks that the binary's sha256 is
+c8211eaaf7a7ec01c07019e27a5013f0e682f71e946b9ae970c36ab31d3877ed. The same source is also available from
+https://busybox.net/downloads/busybox-1.35.0.tar.bz2.
+
+musl libc, MIT License
+----------------------
+The busybox binary is statically linked with musl libc (commit b76f37fd5625d038141b52184956fb4b7838e9a5,
+https://git.musl-libc.org/cgit/musl). License text: _bin/licenses/musl-COPYRIGHT.

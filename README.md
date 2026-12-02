@@ -108,11 +108,13 @@ On a Linux x86_64 machine, or inside a Slurm allocation:
 
 ```bash
 pip install open-daytona            # add [harbor] for Harbor
-open-daytona up                     # first run downloads the pinned runsc; prints DAYTONA_API_URL and DAYTONA_API_KEY
+open-daytona up                     # prints DAYTONA_API_URL and DAYTONA_API_KEY
 eval "$(open-daytona env)"          # in any shell, while the pool runs
 open-daytona down                   # stops the pool and its sandboxes
 ```
 
+The Linux x86_64 wheel bundles the patched runsc and a static busybox (`NOTICE` lists them and their licenses), so
+`up` itself downloads nothing and starts on a node without internet (images then come from a `--shared-cache`).
 `up` checks the machine (`unshare -Ur true`; for GPUs, that runsc's nvproxy supports the driver), creates a token,
 and starts one daemon and a gateway on 127.0.0.1 in the background, with state and logs in
 `~/.local/share/open-daytona`. It gives sandboxes the GPUs of the allocation (`CUDA_VISIBLE_DEVICES` or Slurm's,
@@ -207,7 +209,7 @@ environment returned across runs. Usage: [replay/README.md](replay/README.md).
 | `slurm/` | pilot job, submit/stop/reload scripts, site config example, optional relay |
 | `replay/` | record–replay parity tools ([`replay/README.md`](replay/README.md)) |
 | `examples/` | asyncio RL harness adapter |
-| `patches/`, `scripts/` | the gVisor patches the default runsc carries, and the script that builds that runsc |
+| `patches/`, `scripts/` | the gVisor patches the default runsc carries, the script that builds that runsc, and the script that builds the PyPI wheels (`build_wheels.sh`; the Linux x86_64 wheel bundles runsc and busybox, see `NOTICE`) |
 | `tests/` | single-node smoke test, Daytona SDK test, admission test |
 | `docs/` | quickstart, Slurm pool, results, semantics, known gaps, design, API, relay, Daytona compatibility, public trial; `docs/assets/` holds the README's figures and the script that draws them |
 | [`AGENTS.md`](AGENTS.md), [`skills/`](skills/README.md) | instructions and skills for coding agents |

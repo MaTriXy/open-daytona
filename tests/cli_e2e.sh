@@ -2,7 +2,8 @@
 # The `open-daytona` command end to end on a Linux x86_64 machine: installs a built wheel into a fresh venv, runs
 # `open-daytona up`, checks that `eval "$(open-daytona env)"` and `open-daytona status` work, runs smoke.py through
 # the gateway and the Daytona SDK test (sdk 0.x, from the harbor extra) against it, a second `up` (already running),
-# then `open-daytona down` and checks that nothing of the pool is left running.
+# then `open-daytona down` and checks that nothing of the pool is left running. With the Linux x86_64 wheel (or a
+# PyPI install that picks it), `up` must use the runsc bundled in the package and download nothing.
 # usage: tests/cli_e2e.sh <wheel or "open-daytona[harbor]==X"> [--no-net]
 #   env: E2E_DIR (venv and state, default ./tmp/cli-e2e-<pid>), E2E_PYTHON (3.10+, default python3), E2E_PORT (8790)
 set -euo pipefail
@@ -20,8 +21,12 @@ rc=0
 fail() { echo "FAIL: $*" >&2; rc=1; }
 trap '"$OD" down || true' EXIT
 t0=$(date +%s)
-"$OD" up --port "$PORT" > "$W/up.out" || { cat "$W/state/logs/"*.stderr >&2 || true; exit 1; }
-echo "up took $(( $(date +%s) - t0 )) s"; cat "$W/up.out"
+"$OD" up --port "$PORT" > "$W/up.out" 2> "$W/up.err" || { cat "$W/up.err" "$W/state/logs/"*.stderr >&2 || true; exit 1; }
+echo "up took $(( $(date +%s) - t0 )) s"; cat "$W/up.err" "$W/up.out"
+if [ -d "$("$W/venv/bin/python" -c 'import open_daytona, os; print(os.path.dirname(open_daytona.__file__))')/_bin" ]; then
+  grep -q "runsc bundled with the package" "$W/up.err" || fail "up did not use the bundled runsc"
+  [ ! -e "$W/state/bin" ] || fail "up installed runsc into the state directory"
+fi
 eval "$("$OD" env)"
 [ "$DAYTONA_API_URL" = "http://127.0.0.1:$PORT/api" ] || fail "DAYTONA_API_URL=$DAYTONA_API_URL"
 [ "$DAYTONA_API_KEY" = "$(cat "$W/state/token")" ] || fail "DAYTONA_API_KEY is not the token"

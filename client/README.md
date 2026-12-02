@@ -8,11 +8,17 @@ runs each sandbox under rootless gVisor, GPU sandboxes included. This package ho
 
   ```bash
   pip install open-daytona
-  open-daytona up              # first run downloads the pinned runsc; prints DAYTONA_API_URL and DAYTONA_API_KEY
+  open-daytona up              # prints DAYTONA_API_URL and DAYTONA_API_KEY
   eval "$(open-daytona env)"
   open-daytona status
   open-daytona down
   ```
+
+  On Linux x86_64, pip picks the wheel that bundles gVisor's runsc (patched) and a static busybox, so `up` itself
+  downloads nothing and starts on a node without internet (images then come from `--shared-cache`); elsewhere `up`
+  downloads runsc and busybox into its state directory on the first run. The bundled programs and their licenses
+  (busybox is GPL-2.0; its source is in the wheel) are listed in
+  [`NOTICE`](https://github.com/andylizf/open-daytona/blob/main/NOTICE).
 
   `up` gives sandboxes the allocation's GPUs and its memory less 10% (`--gpus`, `--mem-gb`, `--port`,
   `--state-dir`, `--shared-cache` change that). What each step does: the repository's `docs/quickstart.md`. A pool

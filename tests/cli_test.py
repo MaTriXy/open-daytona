@@ -1,6 +1,7 @@
 """The `open-daytona` command's parts that need no gVisor (client/open_daytona/cli.py): memory and GPU defaults, the
-token, the export lines, and how up, env, status and down treat a pool that is already running, half running or not
-running (faked with sleeping processes whose command lines name sbxd.py and gateway.py). Linux only (reads /proc).
+token, the export lines, which runsc up uses (the one bundled in the package, else the state directory's), and how
+up, env, status and down treat a pool that is already running, half running or not running (faked with sleeping
+processes whose command lines name sbxd.py and gateway.py). Linux only (reads /proc).
 
 usage: python3 tests/cli_test.py
 """
@@ -81,6 +82,24 @@ try:
     check("token: kept on the next run", cli.make_token(tok_path) == tok)
     check("export lines", cli.env_lines(8790, "t") == ["export DAYTONA_API_URL=http://127.0.0.1:8790/api",
                                                        "export DAYTONA_API_KEY=t"])
+
+    # runsc: the bundled one when this install has it (made executable), else <state>/bin from install_runsc.sh
+    b = os.path.join(W, "bundled")
+    os.makedirs(os.path.join(b, "gvisor-bin"))
+    os.makedirs(os.path.join(b, "tools"))
+    check("no bundled runsc: None", cli.bundled_runsc(b) is None)
+    for f in ("runsc", "gvisor-bin/runsc-netgofer", "tools/busybox"):
+        open(os.path.join(b, f), "w").close()
+        os.chmod(os.path.join(b, f), 0o644)
+    got = cli.bundled_runsc(b)
+    check("bundled runsc found and made executable", got == os.path.join(b, "runsc") and all(
+        os.access(os.path.join(b, f), os.X_OK) for f in ("runsc", "gvisor-bin/runsc-netgofer", "tools/busybox")), got)
+    sbin = os.path.join(W, "st", "bin")
+    os.makedirs(os.path.join(sbin, "tools"))
+    open(os.path.join(sbin, "runsc"), "w").close()
+    open(os.path.join(sbin, "tools", "busybox"), "w").close()
+    check("installed runsc in the state directory is kept",
+          cli.install_runsc(os.path.join(W, "st")) == os.path.join(sbin, "runsc"))
 
     # not running
     empty = os.path.join(W, "empty")
