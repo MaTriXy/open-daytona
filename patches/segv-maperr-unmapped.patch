@@ -1,0 +1,122 @@
+From: Peter Stenger <stengerp@google.com>
+Subject: Report SEGV_MAPERR for faults on unmapped addresses on every platform.
+
+Upstream: https://github.com/gvisor/gvisor/pull/17866 (commit 711b2b85925754a58e1220c03122f8d1f66057fe by Peter Stenger),
+open and unmerged on 2026-12-02. open-daytona carries it in its default runsc until that pull request merges and the
+pinned gVisor commit includes it; then this file and its line in scripts/build_runsc_patched.sh go.
+
+This is the pkg/ part of that commit, applied to gVisor's go branch at 2b28ba4f with its content unchanged (only the
+hunk offset in subprocess.go differs). The commit's tests (test/syscalls/linux/mmap.cc, exceptions.cc) are not part of
+the go branch and are left out. tests/segv_code_test.py checks the behaviour against a running daemon.
+
+Upstream commit message:
+
+Linux picks the SIGSEGV si_code from the vma lookup: no vma covering the
+address is SEGV_MAPERR, a vma that forbids the access is SEGV_ACCERR
+(arch/x86/mm/fault.c:do_user_addr_fault(): bad_area_nosemaphore() vs
+bad_area_access_error()). After a failed HandleUserFault the sentry corrected
+only the ACCERR case (EPERM) and otherwise kept the platform's code. The KVM
+platform derives that code from the access type alone (vCPU.fault reports any
+write or instruction fetch as SEGV_ACCERR), so on KVM a write to or a jump into
+an unmapped page raised SEGV_ACCERR. systrap and ptrace forward the host's
+siginfo and are unaffected.
+
+Valgrind extends a client stack only on SEGV_MAPERR inside its stack
+reservation (coregrind/m_signals.c:extend_stack_if_appropriate), so on KVM
+programs run under valgrind die at their first stack extension with "Bad
+permissions for mapped region".
+
+The sentry now also sets SEGV_MAPERR when the vma lookup fails with EFAULT.
+This only runs for faults the sentry could not handle.
+
+Only page faults carry an access type. The ptrace platform treated every
+SIGSEGV as a page fault, so a general protection fault (SI_KERNEL, e.g. from
+hlt) reached the fault path and would now have been reported as SEGV_MAPERR.
+It now passes SIGSEGVs whose code is not SEGV_MAPERR or SEGV_ACCERR through as
+plain signals, as KVM already does. systrap gets the same check. On amd64 its
+stub records an error code only for page faults, so such SIGSEGVs already had
+no access type there, but on arm64 it copies the ESR for any SIGSEGV.
+
+Signed-off-by: Peter Stenger <stengerp@google.com>
+
+diff --git a/pkg/abi/linux/signal.go b/pkg/abi/linux/signal.go
+index e828a2089..f92f98402 100644
+--- a/pkg/abi/linux/signal.go
++++ b/pkg/abi/linux/signal.go
+@@ -245,6 +245,15 @@ const (
+ 	SI_ASYNCNL = -60
+ )
+ 
++// SEGV_* codes are only meaningful for SIGSEGV.
++const (
++	// SEGV_MAPERR indicates that no mapping covers the faulting address.
++	SEGV_MAPERR = 1
++
++	// SEGV_ACCERR indicates that the mapping forbids the access.
++	SEGV_ACCERR = 2
++)
++
+ // CLD_* codes are only meaningful for SIGCHLD.
+ const (
+ 	// CLD_EXITED indicates that a task exited.
+diff --git a/pkg/sentry/kernel/task_run.go b/pkg/sentry/kernel/task_run.go
+index d13f9cc1d..12f51a892 100644
+--- a/pkg/sentry/kernel/task_run.go
++++ b/pkg/sentry/kernel/task_run.go
+@@ -329,11 +329,17 @@ func (app *runApp) execute(t *Task) taskRunState {
+ 				}
+ 			}
+ 
+-			// Fixup SIGSEGV err code if necessary; MProtect is capable of unmapping
+-			// address ranges from the user process, in which case the initial
+-			// signal may very well have appeared as SEGV_MAPERR, but we know better.
+-			if sig == linux.SIGSEGV && err == linuxerr.EPERM {
+-				info.Code = 2 // SEGV_ACCERR
++			// The platform's code describes the host or hardware fault, not our
++			// vmas (KVM reports every write or instruction fetch as SEGV_ACCERR).
++			// Derive it from the vma lookup like Linux's do_user_addr_fault():
++			// bad_area_nosemaphore() or bad_area_access_error().
++			if sig == linux.SIGSEGV {
++				switch err {
++				case linuxerr.EPERM:
++					info.Code = linux.SEGV_ACCERR
++				case linuxerr.EFAULT:
++					info.Code = linux.SEGV_MAPERR
++				}
+ 			}
+ 
+ 			if sig == linux.SIGSEGV && t.tg.sigsegvLockCount.Load() != 0 {
+diff --git a/pkg/sentry/platform/ptrace/ptrace.go b/pkg/sentry/platform/ptrace/ptrace.go
+index faa6c393b..0936c06f3 100644
+--- a/pkg/sentry/platform/ptrace/ptrace.go
++++ b/pkg/sentry/platform/ptrace/ptrace.go
+@@ -181,6 +181,12 @@ restart:
+ 		goto restart
+ 	}
+ 
++	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
++	// protection faults (SI_KERNEL), are delivered as plain signals.
++	if si.Code != linux.SEGV_MAPERR && si.Code != linux.SEGV_ACCERR {
++		return &si, hostarch.NoAccess, platform.ErrContextSignal
++	}
++
+ 	// Got a page fault. Ideally, we'd get real fault type here, but ptrace
+ 	// doesn't expose this information. Instead, we use a simple heuristic:
+ 	//
+diff --git a/pkg/sentry/platform/systrap/subprocess.go b/pkg/sentry/platform/systrap/subprocess.go
+index ef117e31d..206631843 100644
+--- a/pkg/sentry/platform/systrap/subprocess.go
++++ b/pkg/sentry/platform/systrap/subprocess.go
+@@ -943,8 +943,11 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
+ 		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
+ 	}
+ 
++	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
++	// protection faults (SI_KERNEL), have unrelated bits in SigError.
+ 	at = hostarch.NoAccess
+-	if c.signalInfo.Signo == int32(linux.SIGSEGV) {
++	if c.signalInfo.Signo == int32(linux.SIGSEGV) &&
++		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR) {
+ 		at = sigErrorToAccessType(ctx.shared.SigError)
+ 	}
+ 	return false, false, at, nil

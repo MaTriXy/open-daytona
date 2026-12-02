@@ -330,6 +330,16 @@ of new memory. Which way a workload goes depends on its mix, so systrap stays th
 under the daemon's current platform, and a checkpoint taken on the other platform has not been tested, so change it
 on a node without stopped sandboxes. Not run: a whole Terminal-Bench 2.0 or RL replay on kvm.
 
+Faults on unmapped addresses reach the application as Linux reports them on both platforms with the default runsc,
+which carries `patches/segv-maperr-unmapped.patch`, upstream's
+[gvisor/gvisor#17866](https://github.com/gvisor/gvisor/pull/17866), until that pull request merges. Upstream gVisor's
+kvm platform reports a write to or a jump into an unmapped page as `SEGV_ACCERR` where Linux and systrap report
+`SEGV_MAPERR`; valgrind grows a program's stack only on `SEGV_MAPERR`, so under kvm it kills every program it runs
+at its first stack extension ("Bad permissions for mapped region"). With the patch the sentry sets the code from its
+own lookup of the address, as Linux does, on every platform. `tests/segv_code_test.py` checks four cases against a running
+daemon: a read, a write and an instruction fetch at an unmapped address (`SEGV_MAPERR`) and a write to a `PROT_READ`
+page (`SEGV_ACCERR`). With `--upstream` the kvm platform keeps the wrong code.
+
 ## File reads
 
 An image's root filesystem is the read-only lower layer of each sandbox's overlay, and the sentry reads its files
