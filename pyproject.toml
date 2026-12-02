@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-daytona"
+version = "0.1.0"
+description = "Clients for open-daytona, a self-hosted Daytona-compatible sandbox pool (rootless gVisor, GPUs included): pool client, Daytona SDK build-context patch, Harbor environment"
+readme = "client/README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+# The tested Harbor line: Harbor 0.25.0 with the Daytona SDK 0.x.
+harbor = ["harbor==0.25.0", "daytona>=0.234,<1", "pyyaml"]
+
+[project.urls]
+Homepage = "https://github.com/andylizf/open-daytona"
+Documentation = "https://github.com/andylizf/open-daytona/blob/main/docs/daytona-compat.md"
+
+[tool.setuptools]
+package-dir = {"" = "client"}
+packages = ["open_daytona"]

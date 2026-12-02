@@ -76,22 +76,26 @@ download, file info and listing, list by labels, stop and delete, and every minu
 `refresh_activity()` and re-arms the TTL with `set_ttl()`. All are among the tested 0.x calls. Its SSH-access and
 network-settings calls are not supported.
 
-For tasks that build an image from local files or ask for GPUs, run Harbor with `client/harbor_env.py` in place of
-`-e daytona`:
+For tasks that build an image from local files or ask for GPUs, run Harbor with open-daytona's environment in place of
+`-e daytona`. It is on PyPI as `open-daytona` (source: `client/open_daytona/harbor.py`):
 
 ```bash
+pip install "open-daytona[harbor]"      # Harbor 0.25.0 with daytona 0.x
 export DAYTONA_API_URL=http://<gateway>:8790/api DAYTONA_API_KEY=$(cat <token file>)
-PYTHONPATH=<open-daytona>/client harbor run -e harbor_env:OpenDaytonaEnvironment -p <task> -a <agent> ...
+harbor run -e open_daytona.harbor:OpenDaytonaEnvironment -p <task> -a <agent> ...
 ```
 
-It is Harbor's own Daytona environment with two changes: it imports `daytona_s3_http.py`, so the separate verifier
+From a checkout without installing, `PYTHONPATH=<open-daytona>/client` with `-e harbor_env:OpenDaytonaEnvironment`
+works too.
+
+It is Harbor's own Daytona environment with two changes: it imports `open_daytona.daytona_s3_http`, so the separate verifier
 (`[verifier] environment_mode = "separate"`, built from `tests/Dockerfile` with COPY sources) and any
 `environment/Dockerfile` with local files build over plain http; and a task whose `docker-compose.yaml` only sizes
 `/dev/shm` and reserves NVIDIA GPUs for its one service `main` runs as a direct sandbox, with that shm size, instead
 of Harbor's Docker-in-Docker compose mode, which refuses GPUs. `--ek gpu_types=H100,H200` replaces a task's
 `gpu_types`. Harbor 0.25.0's `daytona` extra resolves to `daytona` 2.x, whose package root no longer exports what
-Harbor's Daytona environment imports, so that environment reports the extra as missing: install `daytona<1` beside it
-(tested: 0.234.0).
+Harbor's Daytona environment imports, so that environment reports the extra as missing; the `harbor` extra of `open-daytona` pins `daytona<1`
+(tested: 0.234.0 and 0.234.1).
 
 Measured in December 2026 with Harbor 0.25.0, `daytona` 0.234.0 and this environment, on one H200 node of a Slurm
 cluster (no internet on the node: images from the shared cache), with a sbxd and a gateway inside one allocation: an

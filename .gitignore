@@ -12,3 +12,6 @@ __pycache__/
 /dist/
 # assembled by .github/workflows/pages.yml
 /_site/
+# built by python -m build (the PyPI package open-daytona)
+/build/
+client/*.egg-info/

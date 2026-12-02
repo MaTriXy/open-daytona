@@ -27,7 +27,7 @@ why.
 |---|---|---|
 | `sbxd/` | node daemon (`sbxd.py`), GPU devices (`gpu.py`), memory enforcer, image builder, network proxy, `install_runsc.sh` | [`docs/design.md`](docs/design.md) |
 | `gateway/` | gateway, CPU admission, Daytona SDK layers (`daytona_compat.py` for 0.x, `daytona_v2.py` for 2.x) | [`docs/api.md`](docs/api.md), [`docs/daytona-compat.md`](docs/daytona-compat.md) |
-| `client/`, `examples/` | standard-library client, asyncio adapter for RL harnesses, Harbor environment (`harbor_env.py`), the SDK's S3 uploads over http (`daytona_s3_http.py`) | the module docstrings |
+| `client/`, `examples/` | standard-library client, asyncio adapter for RL harnesses, Harbor environment (`open_daytona/harbor.py`; `client/open_daytona/` is the PyPI package `open-daytona`, the top-level `client/*.py` are shims), the SDK's S3 uploads over http (`daytona_s3_http.py`) | the module docstrings |
 | `slurm/` | pilot job, plan/start/stop/reload scripts, autoscaler, site config example, optional relay | [`slurm/open-daytona.env.example`](slurm/open-daytona.env.example), [`docs/relay.md`](docs/relay.md) |
 | `replay/` | record and replay of agent episodes across sandbox backends | [`replay/README.md`](replay/README.md) |
 | `patches/`, `scripts/` | the gVisor patches the default runsc carries, and its build script | `sbxd/install_runsc.sh` header |
