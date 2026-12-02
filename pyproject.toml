@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-daytona"
-version = "0.1.0"
-description = "Clients for open-daytona, a self-hosted Daytona-compatible sandbox pool (rootless gVisor, GPUs included): pool client, Daytona SDK build-context patch, Harbor environment"
+version = "0.2.0"
+description = "open-daytona, a self-hosted Daytona-compatible sandbox pool (rootless gVisor, GPUs included): a one-command local pool, the pool client, the Daytona SDK build-context patch and a Harbor environment"
 readme = "client/README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -20,6 +20,15 @@ harbor = ["harbor==0.25.0", "daytona>=0.234,<1", "pyyaml"]
 Homepage = "https://github.com/andylizf/open-daytona"
 Documentation = "https://github.com/andylizf/open-daytona/blob/main/docs/daytona-compat.md"
 
+[project.scripts]
+open-daytona = "open_daytona.cli:main"
+
+# The server code `open-daytona up` runs is the repository's sbxd/ and gateway/ themselves, mapped into the package as
+# open_daytona/_server/{sbxd,gateway} (scripts, not imported: they run as `python -I .../sbxd.py`), so there is one
+# copy of it in the repository.
 [tool.setuptools]
-package-dir = {"" = "client"}
-packages = ["open_daytona"]
+package-dir = {"" = "client", "open_daytona._server.sbxd" = "sbxd", "open_daytona._server.gateway" = "gateway"}
+packages = ["open_daytona", "open_daytona._server.sbxd", "open_daytona._server.gateway"]
+
+[tool.setuptools.package-data]
+"open_daytona._server.sbxd" = ["install_runsc.sh"]

@@ -11,6 +11,44 @@
 
 ## One node
 
+With pip (Linux x86_64):
+
+```bash
+pip install open-daytona
+open-daytona up        # prints export DAYTONA_API_URL=... and DAYTONA_API_KEY=...
+eval "$(open-daytona env)"
+open-daytona status
+open-daytona down
+```
+
+What `open-daytona up` does, in order:
+
+1. If a pool from the same state directory runs, prints its export lines and stops there.
+2. Checks for Linux x86_64, `curl`, `sha256sum`, `tar` and `unshare`, and that `unshare -Ur true` works.
+3. Works out the memory and the GPUs. `--mem-gb auto` (the default) is the smallest of the process's cgroup limit,
+   `SLURM_MEM_PER_NODE` and the machine's RAM, less 10% (at least 2 GB); the daemon holds back 5% of that (1 to 8 GB)
+   for itself. `--gpus auto` takes the `/dev/nvidia<N>` it can open, narrowed to those `CUDA_VISIBLE_DEVICES` (else
+   `SLURM_STEP_GPUS` or `SLURM_JOB_GPUS`) names, mapped through nvidia-smi's index and UUID; `--gpus N` takes the
+   first N of those, `--gpus none` none.
+4. On the first run, installs runsc into `<state>/bin` with `sbxd/install_runsc.sh` (the pinned patched release,
+   checked by sha256, and a static busybox). On a node without internet, copy `<state>/bin` from a machine where `up`
+   ran.
+5. With GPUs, checks that the host driver is one `runsc nvproxy list-supported-drivers` lists.
+6. Creates the token, `<state>/token` (mode 600), unless it exists.
+7. Starts sbxd on 127.0.0.1:`port+1` and the gateway on 127.0.0.1:`port` (default 8790), in the background, with
+   `python -I` from the package's copy of `sbxd/` and `gateway/`; logs in `<state>/logs/`, ports and pids in
+   `<state>/pool.json`.
+8. Waits until the gateway's `/v1/health` lists the daemon (`--wait`, default 120 s; on a timeout it stops both and
+   names the logs), then prints the two export lines.
+
+The state directory is `~/.local/share/open-daytona` unless `--state-dir` or `OPEN_DAYTONA_STATE` says otherwise; it
+also holds the images (`images/`) and sandboxes (`job/`), so put it on node-local disk. `--shared-cache <dir>` passes
+a shared image cache to the daemon (nodes without internet take their base images from it). `down` sends the gateway
+and the daemon SIGTERM (the daemon gives running commands up to 120 s), then kills what is left of the pool's
+sandboxes. `tests/cli_e2e.sh` checks all of this on a Linux machine.
+
+From a checkout, by hand:
+
 ```bash
 git clone https://github.com/andylizf/open-daytona.git && cd open-daytona
 bash sbxd/install_runsc.sh          # gVisor runsc (patched on x86_64, see docs/known-gaps.md) + a static busybox, into ./bin

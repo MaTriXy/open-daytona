@@ -97,13 +97,29 @@ whole pool through the gateway. When the gateway cannot reach the compute nodes,
 ### Requirements
 
 - Linux on x86_64 or aarch64 with unprivileged user namespaces (`unshare -Ur true` works).
-- Python 3.9 or newer, standard library only; `curl`, `bzip2`, `tar`; `lz4` for the shared image cache.
+- Python 3.9 or newer, standard library only (3.10 for the `open-daytona` command); `curl`, `bzip2`, `tar`; `lz4`
+  for the shared image cache.
 - Tens of GB of node-local disk.
 - For a pool: Slurm, and a filesystem shared by the login node and the compute nodes.
 
 ### Quickstart: one node
 
-Install gVisor, create a token, and start a daemon and a gateway:
+On a Linux x86_64 machine, or inside a Slurm allocation:
+
+```bash
+pip install open-daytona            # add [harbor] for Harbor
+open-daytona up                     # first run downloads the pinned runsc; prints DAYTONA_API_URL and DAYTONA_API_KEY
+eval "$(open-daytona env)"          # in any shell, while the pool runs
+open-daytona down                   # stops the pool and its sandboxes
+```
+
+`up` checks the machine (`unshare -Ur true`; for GPUs, that runsc's nvproxy supports the driver), creates a token,
+and starts one daemon and a gateway on 127.0.0.1 in the background, with state and logs in
+`~/.local/share/open-daytona`. It gives sandboxes the GPUs of the allocation (`CUDA_VISIBLE_DEVICES` or Slurm's,
+else every GPU it can open) and its memory less 10%; `--gpus`, `--mem-gb`, `--port` and `--shared-cache` change
+that, and `open-daytona status` shows what runs.
+
+The same from a checkout, by hand:
 
 ```bash
 git clone https://github.com/andylizf/open-daytona.git && cd open-daytona
@@ -115,7 +131,8 @@ python3 -I sbxd/sbxd.py --bind 127.0.0.1 --port 8791 --job-dir ./tmp/job --image
 python3 -I gateway/gateway.py --port 8790 --backends 127.0.0.1:8791 &
 ```
 
-Then create a sandbox with the unmodified Daytona SDK, as in the recording above:
+Then create a sandbox with the unmodified Daytona SDK, as in the recording above (with `open-daytona up`, the token is
+the `DAYTONA_API_KEY` it printed):
 
 ```bash
 pip install daytona

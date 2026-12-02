@@ -81,9 +81,14 @@ For tasks that build an image from local files or ask for GPUs, run Harbor with 
 
 ```bash
 pip install "open-daytona[harbor]"      # Harbor 0.25.0 with daytona 0.x
-export DAYTONA_API_URL=http://<gateway>:8790/api DAYTONA_API_KEY=$(cat <token file>)
+open-daytona up                         # a one-node pool on this machine or allocation (docs/quickstart.md)
+eval "$(open-daytona env)"              # DAYTONA_API_URL=http://127.0.0.1:8790/api and DAYTONA_API_KEY
 harbor run -e open_daytona.harbor:OpenDaytonaEnvironment -p <task> -a <agent> ...
+open-daytona down
 ```
+
+Against a pool started some other way, set `DAYTONA_API_URL=http://<gateway>:8790/api` and
+`DAYTONA_API_KEY=$(cat <token file>)` yourself.
 
 From a checkout without installing, `PYTHONPATH=<open-daytona>/client` with `-e harbor_env:OpenDaytonaEnvironment`
 works too.
