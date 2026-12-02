@@ -514,6 +514,21 @@ s.snapshot(s.used, me.GB)
 check("snapshot_keeps_running_victim_with_ps_only", s.snap[1] and s.snap[1][0] == 45 and sim()["calls"] == ["ps"],
       (s.snap[1] and s.snap[1][:2], sim()["calls"]))
 
+# a census starts under a quarter of the limit and its `ps` stalls; an allocator then passes the quarter: a snapshot
+# starts at once, not after the census (they shared one busy flag, and a dd at 1.6 GB/s reached the limit first)
+procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1)}
+s, sim = simbox("census-and-snapshot", procs)
+S = sim()
+S["ps_delay_once"] = LATE
+json.dump(S, open(os.path.join(s.d, "sim.json"), "w"))
+s.background(100 << 20, me.GB, 1000.0)
+time.sleep(0.2)
+census_running = s.census_busy
+s.background(400 << 20, me.GB, 1000.1)
+check("snapshot_starts_while_census_runs", census_running and s.snap_busy, (census_running, s.snap_busy))
+while s.census_busy or s.snap_busy:
+    time.sleep(0.05)
+
 # a status read from before an exec (pid 20 was a shell, now dd) is not used for dd
 procs = {1: ("sh", 4000, None, 0.1), 3: ("sleep", 2600, None, 0.1), 20: ("dd", 1536 << 10, None, 0.1, LATE)}
 s, sim = simbox("exec-cache", procs)

@@ -156,7 +156,7 @@ class Sb:
         self.known = {}  # pid -> its last status read (choose_victim)
         self.read_t = {}  # pid -> when that read was
         self.reads, self.reads_lock, self.killing = set(), threading.Lock(), False
-        self.census_t = 0.0
+        self.census_t, self.census_busy = 0.0, False
         self.hist = collections.deque(maxlen=32)  # (time, charge) of the main loop's last passes (charge_rising)
         self.timing = None  # (call, pid, seconds) of the last choice, logged with a kill that came to nothing
         self.written = None
@@ -413,7 +413,18 @@ class Sb:
         except Exception:
             LOG("census_error", id=self.id, error=traceback.format_exc()[-300:])
         finally:
-            self.census_t, self.snap_busy = time.time(), False
+            self.census_t, self.census_busy = time.time(), False
+
+    def background(self, used, limit, t):
+        """From the main loop, under the limit: start a snapshot when want_snapshot, else, under SNAP_FRACTION, a census
+        every CENSUS_SEC. Each has its own busy flag: a census running when an allocator starts (its `ps` can stall
+        0.3 s) must not hold off the first snapshot (sharing one flag, a dd at 1.6 GB/s reached the limit first)."""
+        if used > limit:
+            return
+        if self.want_snapshot(used, limit, t):
+            self.spawn("snap_busy", self.snapshot, used, limit)
+        elif used <= SNAP_FRACTION * limit and not self.census_busy and t - self.census_t > CENSUS_SEC:
+            self.spawn("census_busy", self.census)
 
     def want_snapshot(self, used, limit, t):
         """Whether to choose the victim in advance now (main loop): above SNAP_FRACTION of the limit, SNAP_FAST after
@@ -725,10 +736,7 @@ def main():
                     s.backstop(used, limit, time.time())
                     if s.busy:
                         continue
-                    if used <= limit and s.want_snapshot(used, limit, time.time()):
-                        s.spawn("snap_busy", s.snapshot, used, limit)
-                    elif used <= SNAP_FRACTION * limit and not s.snap_busy and time.time() - s.census_t > CENSUS_SEC:
-                        s.spawn("snap_busy", s.census)
+                    s.background(used, limit, time.time())
                     if used > limit:
                         s.spawn("busy", s.oom_kill, used, limit)
                 except Exception:
