@@ -1,7 +1,7 @@
 diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
 --- a/pkg/sentry/pgalloc/pgalloc.go
 +++ b/pkg/sentry/pgalloc/pgalloc.go
-@@ -51,6 +51,24 @@ func pagesPerHugePage() uint64 {
+@@ -51,6 +51,35 @@ func pagesPerHugePage() uint64 {
  	return uint64(hostarch.HugePageSize >> hostarch.PageShift)
  }
  
@@ -18,15 +18,26 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
 +// zeroed here instead, and stay committed, so the touches do not fault on the
 +// host. The memory kept is bounded by smallWasteKeep per MemoryFile, and it
 +// was committed already when it became waste.
++//
++// recycleUncommittedMax is a huge page because that is the unit a private
++// anonymous page fault allocates in (mm.getPMAsInternalLocked expands the
++// faulting range to hugepage alignment). With a smaller bound those faults
++// never recycle, and a program whose processes free and refault anonymous
++// memory quickly can free it faster than the releaser decommits it: nine
++// forked decoder pools (54 processes) allocating and freeing 438 KiB NumPy
++// temporaries grew the memory file's committed size by about 1 GB/s, to
++// 65 GB in a minute, while the processes held about 6 GB; stopping them let
++// the releaser bring it back to 1.4 GB within 10 s. Recycling at this bound
++// held it at 1.5 GB.
 +const (
 +	smallWasteKeep        = 4 << 20
-+	recycleUncommittedMax = 256 << 10
++	recycleUncommittedMax = 2 << 20
 +)
 +
  // MemoryFile is a memmap.File whose pages may be allocated to arbitrary
  // users.
  type MemoryFile struct {
-@@ -122,6 +140,15 @@ type MemoryFile struct {
+@@ -122,6 +151,15 @@ type MemoryFile struct {
  	// haveWaste is protected by mu.
  	haveWaste bool
  
@@ -42,7 +53,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  	// releaseCond is signaled (with mu locked) when haveWaste or destroyed
  	// transitions from false to true.
  	releaseCond sync.Cond
-@@ -637,7 +664,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange,
+@@ -637,7 +675,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange,
  	}
  
  	var dsts safemem.BlockSeq
@@ -51,7 +62,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  		needHugeTouch := false
  		if alloc.recycled {
  			// We will need writable page table entries in our address space to
-@@ -760,14 +787,19 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
+@@ -760,14 +798,19 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
  	f.mu.Lock()
  	defer f.mu.Unlock()
  
@@ -73,7 +84,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  			// Update reference count for these pages from 0 to 1.
  			unfree.MutateFullRange(fr, func(ufseg unfreeIterator) bool {
  				uf := ufseg.ValuePtr()
-@@ -1310,6 +1342,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+@@ -1310,6 +1353,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
  	defer f.mu.Unlock()
  
  	haveWaste := false
@@ -81,7 +92,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
  		unwaste := &f.unwasteSmall
  		unfree := &f.unfreeSmall
-@@ -1328,6 +1361,11 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+@@ -1328,6 +1372,11 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
  				wasteFR := ufseg.Range()
  				unwaste.RemoveFullRange(wasteFR)
  				haveWaste = true
@@ -93,7 +104,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  				// Reclassify waste memory as System until it's recycled or
  				// released.
  				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
-@@ -1351,12 +1389,25 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+@@ -1351,12 +1400,25 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
  
  	// Wake the releaser if we marked any pages as waste. Leave this until just
  	// before unlocking f.mu.
@@ -120,7 +131,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  // releaserMain implements the releaser goroutine.
  func (f *MemoryFile) releaserMain() {
  	f.mu.Lock()
-@@ -1393,6 +1444,15 @@ MainLoop:
+@@ -1393,6 +1455,15 @@ MainLoop:
  		for i, unwaste := range []*unwasteSet{&f.unwasteSmall, &f.unwasteHuge} {
  			if uwgap := unwaste.LastLargeEnoughGap(1); uwgap.Ok() {
  				fr := uwgap.Range()
@@ -136,7 +147,7 @@ diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
  				// Linux serializes fallocate()s on shmem files, so limit the amount we
  				// release at once to avoid starving Decommit().
  				const maxReleasingBytes = 128 << 20 // 128 MB
-@@ -1400,6 +1460,9 @@ MainLoop:
+@@ -1400,6 +1471,9 @@ MainLoop:
  					fr.Start = fr.End - maxReleasingBytes
  				}
  				unwaste.Insert(uwgap, fr, unwasteInfo{})
@@ -199,7 +210,7 @@ diff --git a/pkg/sentry/pgalloc/recycle_test.go b/pkg/sentry/pgalloc/recycle_tes
 new file mode 100644
 --- /dev/null
 +++ b/pkg/sentry/pgalloc/recycle_test.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,113 @@
 +package pgalloc
 +
 +import (
@@ -271,6 +282,39 @@ new file mode 100644
 +	after, _ := f.TotalUsage()
 +	if after < before {
 +		t.Errorf("file usage fell from %d to %d bytes: the freed pages were decommitted", before, after)
++	}
++	f.forEachMappingSlice(fr2, func(bs []byte) {
++		for i, b := range bs {
++			if b != 0 {
++				t.Fatalf("recycled byte %d is %#x, want 0", i, b)
++			}
++		}
++	})
++}
++
++// An uncommitted allocation of a huge page, the unit of a private anonymous
++// page fault, recycles freed pages too.
++func TestFaultUnitUncommittedAllocationRecyclesWaste(t *testing.T) {
++	f := newRecycleTestFile(t)
++	opts := AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted}
++	const n = 2 << 20 // hostarch.HugePageSize on amd64
++	fr1, err := f.Allocate(n, opts)
++	if err != nil {
++		t.Fatalf("Allocate: %v", err)
++	}
++	f.forEachMappingSlice(fr1, func(bs []byte) {
++		for i := range bs {
++			bs[i] = 0x5a
++		}
++	})
++	f.DecRef(fr1)
++	fr2, err := f.Allocate(n, opts)
++	if err != nil {
++		t.Fatalf("Allocate: %v", err)
++	}
++	defer f.DecRef(fr2)
++	if fr2 != fr1 {
++		t.Errorf("second allocation got %v, want the freed %v recycled", fr2, fr1)
 +	}
 +	f.forEachMappingSlice(fr2, func(bs []byte) {
 +		for i, b := range bs {

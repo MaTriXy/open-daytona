@@ -7,8 +7,9 @@
 # the devpts fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062 (without it, C-c written to a terminal
 # can raise no SIGINT; docs/known-gaps.md), patches/cow-break-page-granular.patch (without it, forked workers hold
 # several times the memory they hold under Linux), patches/recycle-small-waste.patch (without it, a program that
-# maps and unmaps a few pages in a loop gets them decommitted and faulted in again every time; docs/design.md,
-# "Memory", for both) and patches/read-through-host-mapping.patch (without it, every read of an image file costs a
+# maps and unmaps a few pages in a loop gets them decommitted and faulted in again every time, and processes that
+# grow and shrink their heaps quickly can free pages faster than gVisor decommits them, so the sandbox's memory
+# climbs far past what they hold; docs/design.md, "Memory", for both) and patches/read-through-host-mapping.patch (without it, every read of an image file costs a
 # host system call; docs/design.md, "File reads"). scripts/build_runsc_patched.sh rebuilds it
 # byte for byte; the tarball's sha256 is pinned below and every file in it is checked against the FILES.sha256 it
 # carries. --upstream (or SBX_RUNSC_UPSTREAM=1) installs gVisor's own release from its bucket instead, checked against
@@ -35,9 +36,9 @@ case "$ARCH" in
     fi ;;
   *) echo "gVisor ships x86_64 and aarch64 only (got $ARCH)" >&2; exit 1 ;;
 esac
-LABEL=release-20261123.0-62-devpts-isig1-cow1-recyc1-mapr1
-PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261123.0-62-devpts-isig1-cow1-recyc1-mapr1/runsc-$LABEL-amd64.tar.gz
-PATCHED_SHA256=482a48361b63be52e5842700a8c293ae145af08e19dfa2db4dcec1b2ffb1bcad
+LABEL=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1
+PATCHED_URL=https://github.com/andylizf/open-daytona/releases/download/runsc-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1/runsc-$LABEL-amd64.tar.gz
+PATCHED_SHA256=5163e796013a2b7e9267675bd433a3652169bc00802b54f3386bc2be3393de51
 if [ "$ARCH" = x86_64 ]; then
   BUSYBOX_URL=${BUSYBOX_URL:-https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox}
   BUSYBOX_SHA256=${BUSYBOX_SHA256:-6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348}

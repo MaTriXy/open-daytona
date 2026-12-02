@@ -241,11 +241,13 @@ Small mappings. A program that maps a few pages, writes them and unmaps them in 
 its 16 KiB frame-stack chunk each time recursion crosses a chunk boundary; glibc for blocks above its mmap threshold)
 gets fresh pages from upstream gVisor every time: the unmap hands the pages to a releaser that decommits them, and
 uncommitted allocations never reuse such pages, so the next mapping's first writes fault zero-filled pages in on the
-host again. The default x86_64 runsc carries `patches/recycle-small-waste.patch`: allocations of up to 256 KiB reuse
+host again. The default x86_64 runsc carries `patches/recycle-small-waste.patch`: allocations of up to 2 MiB reuse
 freed pages, zeroed by the sentry, and the releaser leaves up to 4 MiB of freed small pages per sandbox in place for
-that (they count toward the sandbox's committed memory; a checkpoint releases them first). The patch carries Go
-tests that `scripts/build_runsc_patched.sh` runs before building; on the unpatched allocator the reuse test fails
-(the freed pages are decommitted). Measured on one node (Xeon Gold 5320), with and without the patch, on both
+that (they count toward the sandbox's committed memory; a checkpoint releases them first). 2 MiB is the unit a
+private anonymous page fault allocates in (the faulting range expanded to hugepage alignment), so heap growth by
+`brk` and blocks glibc maps on its own fall under it. The patch carries Go tests that `scripts/build_runsc_patched.sh`
+runs before building; on the unpatched allocator the reuse tests fail (the freed pages are decommitted, and a 2 MiB
+allocation gets a fresh range). Measured on one node (Xeon Gold 5320), with and without the patch, on both
 platforms ([Platform](#platform)):
 
 | | Linux | systrap | systrap, patched | kvm | kvm, patched |
@@ -256,8 +258,20 @@ platforms ([Platform](#platform)):
 On other work (another node, Xeon Gold 5220R, systrap) it changed nothing measurable: 8 forked children writing to
 a 512 MiB inherited heap took 0.81 and 0.83 s against 0.84 and 0.86 s patched, peaking at 810 and 811 MB; compiling
 the Python standard library took 3.5 to 3.7 s against 3.2 to 3.4 s; mapping, writing and unmapping 1 MiB blocks (above
-the 256 KiB bound) took 693 and 700 µs per round against 680 and 721 µs. After 200,000 rounds of 16 KiB the sandbox held 41.2 MB
+the 256 KiB bound the patch had then) took 693 and 700 µs per round against 680 and 721 µs. After 200,000 rounds of 16 KiB the sandbox held 41.2 MB
 committed against 37.8 MB without the patch, the difference within the 4 MiB kept.
+
+Heaps that churn. Freed pages that nothing recycles wait for the releaser, one goroutine that decommits them range by
+range. Processes that free and refault memory fast enough outrun it, and the sandbox's committed memory then climbs
+with nothing holding it. FantasticML's chip-macro-placement-search does this: nine oracles, each with five forked
+decoders whose glibc heaps grow and shrink by `brk` about 1,200 times a second (strace of one decoder: 24,263 `brk`
+calls in 20 s and no other memory call). Natively its 45 runs peak at 7.1 GB PSS (9.0 GB RSS) over 40 minutes. With
+the 256 KiB bound the sandbox's committed memory grew by about 1 GB/s while its processes held about 6 GB (in-sandbox
+RSS); stopping them with SIGSTOP let the releaser bring 65 GB back to 1.4 GB within 10 s, and a full evaluation
+passed 375 GB within 6 minutes. With the 2 MiB bound the same nine oracles held 1.5 GB. `tests/churn_memory_test.py`
+reproduces the pattern without the task (48 forked processes, each mallocing, touching and freeing 448 KiB from a
+`brk` heap that glibc trims on free, for 60 s): 119.5 GB committed, killed by the memory limit, with the 256 KiB bound;
+97 MB with the 2 MiB bound.
 
 Typical charge per sandbox under RL rollouts: about 40 MB for an idle agent at a shell prompt with tmux, 1–2 GB
 during a build or test step.

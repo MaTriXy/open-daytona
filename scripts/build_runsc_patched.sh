@@ -5,8 +5,8 @@
 # patches/devpts-isig-pending-line.patch, the fix proposed upstream as https://github.com/gvisor/gvisor/pull/18062;
 # patches/cow-break-page-granular.patch, which copies only the written pages on a copy-on-write break, as Linux does
 # (upstream copies the 2 MiB around them, so forked workers hold far more memory than under Linux);
-# patches/recycle-small-waste.patch, which lets small mappings reuse recently freed pages instead of having them
-# decommitted and faulted in again (docs/design.md, "Memory", for both); and patches/read-through-host-mapping.patch,
+# patches/recycle-small-waste.patch, which lets allocations of up to 2 MiB (an anonymous page fault's unit) reuse
+# recently freed pages instead of having them decommitted and faulted in again (docs/design.md, "Memory", for both); and patches/read-through-host-mapping.patch,
 # which serves repeated reads of a file on a read-only mount (an image's root filesystem) by copying from the
 # sentry's mapping of its host file descriptor instead of a host read per call (docs/design.md, "File reads").
 #
@@ -31,10 +31,10 @@ commit=2b28ba4fface1d0ee0136c84da507d93c91e41e1   # go branch: "Merge release-20
 release=20261123.0                                  # the upstream release whose C sidecars ship alongside
 # Not in release format (release-YYYYMMDD.N) on purpose: with a release-format label runsc requires every sidecar in
 # gvisor-bin/ to carry the same label and may download missing ones, which would reject the upstream C sidecars.
-label=release-20261123.0-62-devpts-isig1-cow1-recyc1-mapr1
+label=release-20261123.0-62-devpts-isig1-cow1-recyc2-mapr1
 patches="devpts-isig-pending-line.patch:d304bc40edd3fb89b61da8aa3e93bbf522dddcd7d417a1a1d535ba869a976f8f
 cow-break-page-granular.patch:a66bb575a5fe1f43ca80c673b6b796091a6fc4a8a5d5447a35dd7f4818a98933
-recycle-small-waste.patch:e11275499fe3e67dc6abb457198c8c918913d6cfc025e8d39d00639e5194ba58
+recycle-small-waste.patch:149b164a98f9352ea65f74f80a17c8f91adf3fcddf4a22cb6e11da230f743d6c
 read-through-host-mapping.patch:6d6a962688b6130b305ae89963f9a83047315f552cb4f229ae67291194ccf83e"
 work=$root/tmp/runsc-build
 src=$work/gvisor

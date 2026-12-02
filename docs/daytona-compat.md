@@ -170,7 +170,7 @@ The hosted Daytona results above for caffe-cifar-10, query-optimize and schemeli
 on 2026-12-01 with the same Harbor, SDK and oracle agent, 3 trials at a time.
 
 The last three tasks ran again that day with the gateway and daemons at `58f4fde` and the runsc that reuses freed
-small pages (`release-20261123.0-62-devpts-isig1-cow1-recyc1`, the current default): 2 trials each, 6 at a time on
+small pages (`release-20261123.0-62-devpts-isig1-cow1-recyc1`): 2 trials each, 6 at a time on
 one 24-core pilot per platform, each pilot on its own node.
 
 | | systrap (Xeon Gold 5320 node) | `--platform auto`, which chose kvm (Xeon Gold 5220R node) |
