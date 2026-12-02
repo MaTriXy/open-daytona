@@ -219,7 +219,9 @@ kernel OOM killer:
   sandbox lost with cause oom.
 
 Because the limit is polled, a fast allocator can overshoot by about 8% before the kill lands. Page cache is not
-counted.
+counted. A process that fills fresh memory in one large system call can end before the kill (dd's single 1.5 GiB read
+at 1.6 GB/s into 1 GiB: 5 of 82 trials): its status reads stall the victim choice while it runs. It then ends with
+rc 0 and nothing else is killed; [known gaps](known-gaps.md#memory-limit-is-polled) has the numbers.
 
 Forked workers. Upstream gVisor breaks copy-on-write by copying the 2 MiB-aligned range around a written page, to
 save faults. After `fork()`, a child that writes a little of a large inherited heap (CPython does, updating reference

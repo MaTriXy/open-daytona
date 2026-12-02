@@ -29,6 +29,16 @@ only the written pages, as Linux does, and holds forked workers to about their L
 faults when children write most of what they inherited ([design](design.md#memory)). With `--upstream`, and always on
 aarch64, the gap remains.
 
+A process that fills fresh memory in one large system call and ends right after it can finish before it is killed.
+Measured on one 16-core cluster node: dd reading 1.5 GiB from /dev/zero in a single read() at about 1.6 GB/s into a
+1 GiB sandbox exited 0 in 5 of 82 trials (it was killed, rc 137, in the other 77); dd's 6 GiB read into 4 GiB and
+python writing 6 GiB by page faults into 4 GiB were killed every time (more than 50 trials each). While a process sits
+in such a call, a status read of the sandbox's processes stalls until the call lets go, and the sandbox's other control
+calls wait behind it; at 1.6 GB/s the charge goes from a quarter of a 1 GiB limit to the limit in about 0.5 s, and when
+the victim chosen ahead is not ready by then, choosing at the limit takes 0.3-0.45 s and the allocator has ended. No
+other process is killed in its place: it ends normally with rc 0, holding at most what it allocated, and a sandbox that
+keeps growing is stopped by the hard line (1.5x the limit plus 1 GiB) whatever happens ([design](design.md#memory)).
+
 ## Memory-mapping churn and system calls
 
 Under gVisor every system call, `mmap`, `munmap` and page fault goes through its kernel; plain computation runs at
