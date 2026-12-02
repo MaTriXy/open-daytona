@@ -20,7 +20,10 @@ NAME_LABEL = "open-daytona.name"    # reserved label: the name given at create
 QID_LABEL = "open-daytona.qid"      # reserved label: the queue id a sandbox was created under (admission.py)
 SHM_LABEL = "open-daytona.shm_mb"   # label a client may set: /dev/shm size in MiB (Docker's --shm-size)
 HIDDEN = (ENV_LABEL, NAME_LABEL, QID_LABEL)
-CONTEXT_MAX_BYTES = 512 << 20        # largest build context (all its files, uncompressed) a create may carry
+# largest build context (all its files, uncompressed) a create may carry. It travels base64-encoded in the create
+# sent to the daemon, so a create holds a few times this in memory on both sides while it is handed over.
+# FantasticML cv-3dgs-densification's verifier context (tests/, its scenes included) is 550 MB.
+CONTEXT_MAX_BYTES = 2 << 30
 CREATE_HOLD = 25.0                   # longest a create request is held waiting for a queued sandbox
 NO_TIMEOUT = 7 * 86400               # a Daytona command without a timeout; /v1 requires one
 SEP = "\n__open_daytona_stderr_%s__\n"
