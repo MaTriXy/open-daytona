@@ -38,6 +38,10 @@ pack() {  # pack <dest dir>: 0 with the tarball in $out, or 1 with the reason in
   err=$(tar -C "$BASE" --ignore-failed-read --warning=no-file-removed -czf "$out.tmp" -T "$list" 2>&1); rc=$?
   if [ $rc -le 1 ] && [ -s "$out.tmp" ] && mv "$out.tmp" "$out" 2>/dev/null; then
     [ -z "$FINAL" ] || { basename "$out" > "$1/job-$JOB.final.tmp" && mv "$1/job-$JOB.final.tmp" "$1/job-$JOB.final"; }
+    # Each tarball holds every trace file the job has kept so far, so it supersedes this job's earlier periodic ones
+    # here; drop them, or a long-lived pilot packing every 10 min fills a small home quota (~1 GB/day per pilot).
+    # final- tarballs are kept.
+    find "$1" -maxdepth 1 -type f -name "job-$JOB-*.tar.gz" ! -name "job-$JOB-final-*" ! -name "$(basename "$out")" -delete 2>/dev/null
     return 0
   fi
   rm -f "$out.tmp"; err="tar_rc=$rc ${err//$'\n'/ | }"; return 1
